@@ -1,0 +1,6 @@
+{
+  "name": "MacClip — Gerenciador de Clipboard macOS",
+  "description": "Gerenciador de histórico da área de transferência inspirado no Maccy para macOS, com busca rápida fuzzy, suporte avançado a imagens, fixação de itens e atalhos de teclado.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
