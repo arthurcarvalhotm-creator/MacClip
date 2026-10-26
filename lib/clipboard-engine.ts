@@ -417,3 +417,22 @@ export function formatRelativeTime(
   const diffDays = Math.floor(diffHours / 24);
   return `há ${diffDays} d`;
 }
+
+/**
+ * Inserts or replaces text at a specific cursor position / selection range.
+ */
+export function insertTextAtCursor(
+  originalText: string,
+  textToInsert: string,
+  cursorStart: number,
+  cursorEnd: number
+): {result: string; newCursorPos: number} {
+  const safeStart = Math.max(0, Math.min(cursorStart, originalText.length));
+  const safeEnd = Math.max(safeStart, Math.min(cursorEnd, originalText.length));
+  const before = originalText.slice(0, safeStart);
+  const after = originalText.slice(safeEnd);
+  const result = before + textToInsert + after;
+  const newCursorPos = safeStart + textToInsert.length;
+  return {result, newCursorPos};
+}
+

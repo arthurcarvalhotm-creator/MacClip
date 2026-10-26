@@ -25,6 +25,8 @@ interface SpotlightOverlayProps {
   copiedId: string | null;
   onCopy: (item: ClipboardItem) => void;
   onTogglePin: (id: string) => void;
+  onInsertAtCursor?: (item: ClipboardItem) => void;
+  autoPasteAtCursor?: boolean;
 }
 
 export default function SpotlightOverlay({
@@ -38,6 +40,8 @@ export default function SpotlightOverlay({
   copiedId,
   onCopy,
   onTogglePin,
+  onInsertAtCursor,
+  autoPasteAtCursor = true,
 }: SpotlightOverlayProps) {
   if (!isOpen) return null;
 
@@ -60,19 +64,22 @@ export default function SpotlightOverlay({
         className="w-full max-w-4xl rounded-2xl bg-[#0F172A] border border-slate-700/90 shadow-2xl overflow-hidden"
       >
         {/* Top Spotlight Search Bar */}
-        <div className="flex items-center gap-3 px-4 py-3.5 border-b border-slate-800 bg-[#131D33]">
+        <div className="flex items-center gap-3 px-4 py-3 border-b border-slate-800 bg-[#131D33]">
           <Search className="w-4 h-4 text-sky-400 shrink-0" />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Busca rápida Maccy (digite texto, app, cor hex ou dimensão da imagem)..."
+            placeholder="Busca rápida Maccy (digite para filtrar e clique para inserir no cursor)..."
             aria-label="Buscar no modo compacto Maccy"
             autoFocus
             className="flex-1 bg-transparent text-sm text-slate-100 placeholder:text-slate-400 focus:outline-none"
           />
+          <span className="text-[11px] font-mono text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20 tabular-nums hidden sm:inline">
+            Clique = Inserir no Cursor
+          </span>
           <span className="text-xs font-mono text-slate-400 tabular-nums hidden sm:inline">
-            {items.length} itens · Esc para fechar
+            {items.length} itens · Esc
           </span>
           <button
             type="button"
@@ -96,6 +103,16 @@ export default function SpotlightOverlay({
                 {items.slice(0, 12).map((item, idx) => {
                   const isSelected = selectedItem?.id === item.id;
                   const isCopied = copiedId === item.id;
+
+                  const handleItemClick = () => {
+                    onSelect(item.id);
+                    if (onInsertAtCursor) {
+                      onInsertAtCursor(item);
+                    } else {
+                      onCopy(item);
+                    }
+                  };
+
                   return (
                     <motion.div
                       key={item.id}
@@ -104,8 +121,7 @@ export default function SpotlightOverlay({
                       animate={{opacity: 1, y: 0}}
                       exit={{opacity: 0, x: -20}}
                       transition={{duration: 0.16, ease: [0.16, 1, 0.3, 1]}}
-                      onClick={() => onSelect(item.id)}
-                      onDoubleClick={() => onCopy(item)}
+                      onClick={handleItemClick}
                       className={`flex items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer transition-colors ${
                         isSelected
                           ? 'bg-sky-600/20 text-white'
@@ -147,12 +163,12 @@ export default function SpotlightOverlay({
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            onCopy(item);
+                            handleItemClick();
                           }}
-                          aria-label={`Copiar rápido ${item.title}`}
-                          className="px-2 py-1 rounded bg-slate-800 hover:bg-sky-600 text-[11px] font-mono tabular-nums text-slate-200 hover:text-white transition-colors whitespace-nowrap"
+                          aria-label={`Inserir ${item.title} no cursor`}
+                          className="px-2 py-1 rounded bg-sky-600 hover:bg-sky-500 text-[11px] font-mono tabular-nums text-white transition-colors whitespace-nowrap"
                         >
-                          {isCopied ? 'Copiado!' : idx < 9 ? `Cmd+${idx + 1}` : 'Copiar'}
+                          {isCopied ? 'Inserido!' : 'Inserir'}
                         </button>
                       </div>
                     </motion.div>
@@ -201,23 +217,30 @@ export default function SpotlightOverlay({
                   <Pin className="w-3 h-3" />
                   <span>{selectedItem.pinned ? 'Desafixar' : 'Fixar'}</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => onCopy(selectedItem)}
-                  className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white flex items-center gap-1 whitespace-nowrap"
-                >
-                  {copiedId === selectedItem.id ? (
-                    <>
-                      <Check className="w-3 h-3" />
-                      <span>Copiado</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3 h-3" />
-                      <span>Copiar (Enter)</span>
-                    </>
-                  )}
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (onInsertAtCursor) {
+                        onInsertAtCursor(selectedItem);
+                      } else {
+                        onCopy(selectedItem);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1 whitespace-nowrap"
+                  >
+                    <Check className="w-3 h-3" />
+                    <span>Inserir no Cursor</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onCopy(selectedItem)}
+                    className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1 whitespace-nowrap"
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>Copiar</span>
+                  </button>
+                </div>
               </div>
             )}
           </div>

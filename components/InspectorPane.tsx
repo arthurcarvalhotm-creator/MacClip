@@ -36,6 +36,7 @@ interface InspectorPaneProps {
   onTogglePin: (id: string) => void;
   onDelete: (id: string) => void;
   onUpdateContent: (id: string, newContent: string) => void;
+  onInsertAtCursor?: (item: ClipboardItem, customText?: string) => void;
 }
 
 export default function InspectorPane({
@@ -46,6 +47,7 @@ export default function InspectorPane({
   onTogglePin,
   onDelete,
   onUpdateContent,
+  onInsertAtCursor,
 }: InspectorPaneProps) {
   const [imageZoom, setImageZoom] = useState<number>(100);
   const [backdropStyle, setBackdropStyle] = useState<'slate' | 'checker' | 'light'>('slate');
@@ -157,19 +159,35 @@ export default function InspectorPane({
 
           <button
             type="button"
+            onClick={() => {
+              if (onInsertAtCursor) {
+                onInsertAtCursor(item);
+              } else {
+                onCopy(item);
+              }
+            }}
+            aria-label={`Inserir ${item.title} diretamente no cursor`}
+            className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Check className="w-3.5 h-3.5" />
+            <span>Inserir no Cursor</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => onCopy(item)}
             aria-label={`Copiar ${item.title} para a área de transferência`}
-            className="px-4 py-2 rounded-lg text-xs font-semibold bg-sky-600 hover:bg-sky-500 text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="px-3 py-2 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             {isCopied ? (
               <>
-                <Check className="w-3.5 h-3.5" />
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
                 <span>Copiado!</span>
               </>
             ) : (
               <>
                 <Copy className="w-3.5 h-3.5" />
-                <span>Copiar (Enter)</span>
+                <span>Copiar</span>
               </>
             )}
           </button>

@@ -68,34 +68,64 @@ export default function NativeMacModal({isOpen, onClose}: NativeMacModalProps) {
 
         <div className="p-6 overflow-y-auto space-y-4">
           <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-            Além de utilizar o <strong>MacClip Web Workspace</strong> diretamente no
-            navegador (com suporte a colagem direta via <kbd className="font-mono">⌘V</kbd>
-            ), você pode compilar o binário nativo para a barra de menus do macOS Sonoma /
-            Sequoia usando o código Swift abaixo, que monitora{' '}
-            <code className="font-mono text-sky-300">NSPasteboard.general.changeCount</code>{' '}
-            em segundo plano exatamente como o Maccy.
+            O utilitário nativo <strong>MacClip</strong> roda permanentemente na{' '}
+            <strong className="text-sky-400">barra de menus superior do macOS</strong> (ao lado
+            do relógio) e pode ser acessado de qualquer tela pelo ícone ou pelo atalho{' '}
+            <kbd className="font-mono bg-slate-800 px-1.5 py-0.5 rounded text-sky-300">
+              Option + V
+            </kbd>
+            .
           </p>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-1.5">
+              <div className="text-xs font-semibold text-emerald-400 flex items-center gap-1.5">
+                <span>✦ Inserção Direta no Cursor ao Clicar</span>
+              </div>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Ao clicar em qualquer texto ou imagem, o MacClip sintetiza instantaneamente o evento
+                de colagem no aplicativo em foco via <code className="text-slate-300">CGEvent</code>
+                . O item é inserido onde o cursor estiver posicionado sem precisar digitar
+                comandos nem copiar novamente.
+              </p>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-1.5">
+              <div className="text-xs font-semibold text-amber-400 flex items-center gap-1.5">
+                <span>✦ Permissão de Acessibilidade do macOS</span>
+              </div>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Para que o Mac permita a inserção automática no cursor de outros aplicativos, habilite
+                o MacClip em:{' '}
+                <strong className="text-slate-300">
+                  Ajustes do Sistema → Privacidade e Segurança → Acessibilidade
+                </strong>
+                .
+              </p>
+            </div>
+          </div>
 
           {/* One-line compilation command */}
           <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
               <code className="text-xs font-mono text-slate-200 truncate">
-                {compileCommand}
+                ./scripts/install-mac.sh
               </code>
             </div>
             <button
               type="button"
               onClick={() => {
+                const cmd = './scripts/install-mac.sh';
                 if (typeof navigator !== 'undefined' && navigator.clipboard) {
-                  navigator.clipboard.writeText(compileCommand).catch(() => {});
+                  navigator.clipboard.writeText(cmd).catch(() => {});
                 }
                 setCopiedCompileCmd(true);
                 setTimeout(() => setCopiedCompileCmd(false), 1800);
               }}
               className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 border border-slate-700 whitespace-nowrap shrink-0"
             >
-              {copiedCompileCmd ? 'Comando Copiado!' : 'Copiar Comando'}
+              {copiedCompileCmd ? 'Comando Copiado!' : 'Copiar Instalador'}
             </button>
           </div>
 

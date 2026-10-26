@@ -285,6 +285,7 @@ export const DEFAULT_IGNORED_APPS = [
 ];
 
 export const NATIVE_SWIFT_MACCY_CODE = `// MacClipApp.swift — Utilitário Nativo macOS (Swift 6 + MenuBarExtra)
+// Colagem direta na posição do cursor do mouse/teclado ao clicar em texto ou imagem
 // Compile no macOS com: swiftc -parse-as-library MacClipApp.swift -o MacClip && ./MacClip
 
 import SwiftUI
@@ -302,12 +303,35 @@ struct ClipEntry: Identifiable, Equatable {
 final class PasteboardManager: ObservableObject {
     @Published var items: [ClipEntry] = []
     @Published var searchQuery: String = ""
+    @Published var autoPasteAtCursor: Bool = true
     private var lastChangeCount = NSPasteboard.general.changeCount
     private var timer: Timer?
 
     init() {
-        timer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
+        // Monitora clipboard a cada 0.4s em segundo plano no macOS
+        timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkPasteboard() }
+        }
+        setupGlobalShortcut()
+    }
+
+    func setupGlobalShortcut() {
+        // Monitora atalho global Option + V para focar o MacClip em qualquer aplicativo
+        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { event in
+            if event.modifierFlags.contains(.option) && event.keyCode == 9 { // 'v'
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+
+    var filteredItems: [ClipEntry] {
+        let sorted = items.sorted {
+            if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+            return $0.timestamp > $1.timestamp
+        }
+        guard !searchQuery.trimmingCharacters(in: .whitespaces).isEmpty else { return sorted }
+        return sorted.filter { entry in
+            (entry.text ?? "Imagem").localizedCaseInsensitiveContains(searchQuery)
         }
     }
 
@@ -319,7 +343,7 @@ final class PasteboardManager: ObservableObject {
         if let img = NSImage(pasteboard: pb) {
             items.insert(ClipEntry(text: nil, image: img, timestamp: .now), at: 0)
         } else if let str = pb.string(forType: .string), !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            items.removeAll { $0.text == str }
+            items.removeAll { $0.text == str && !$0.isPinned }
             items.insert(ClipEntry(text: str, image: nil, timestamp: .now), at: 0)
         }
     }
@@ -329,10 +353,35 @@ final class PasteboardManager: ObservableObject {
         pb.clearContents()
         if let img = entry.image {
             pb.writeObjects([img])
+            if let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
+                pb.setData(png, forType: .png)
+            }
         } else if let text = entry.text {
             pb.setString(text, forType: .string)
         }
         lastChangeCount = pb.changeCount
+    }
+
+    /// Insere diretamente o item (texto ou imagem) onde está o cursor do mouse/aplicativo ativo
+    func pasteDirectlyAtCursor(_ entry: ClipEntry) {
+        copyToPasteboard(entry)
+
+        // Se auto-paste estiver ativo, simula Cmd+V imediatamente no aplicativo em foco
+        if autoPasteAtCursor {
+            // Esconde temporariamente a janela para devolver foco ao app onde o cursor está
+            NSApp.hide(nil)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                let src = CGEventSource(stateID: .combinedSessionState)
+                let vKey: CGKeyCode = 9 // ANSI 'v'
+                let down = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: true)
+                down?.flags = .maskCommand
+                let up = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: false)
+                up?.flags = .maskCommand
+                down?.post(tap: .cghidEventTap)
+                up?.post(tap: .cghidEventTap)
+            }
+        }
     }
 }
 
@@ -343,36 +392,74 @@ struct MacClipNativeApp: App {
     var body: some Scene {
         MenuBarExtra("MacClip", systemImage: "paperclip") {
             VStack(alignment: .leading, spacing: 8) {
-                TextField("Buscar no histórico (⌘F)...", text: $manager.searchQuery)
-                    .textFieldStyle(.roundedBorder)
-                Divider()
-                ForEach(Array(manager.items.prefix(9).enumerated()), id: \\.element.id) { index, item in
-                    Button {
-                        manager.copyToPasteboard(item)
-                    } label: {
-                        HStack {
-                            if let img = item.image {
-                                Image(nsImage: img)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(width: 28, height: 20)
-                            }
-                            Text(item.text ?? "Imagem (\\(Int(item.image?.size.width ?? 0))×\\(Int(item.image?.size.height ?? 0)))")
-                                .lineLimit(1)
-                            Spacer()
-                            Text("⌘\\(index + 1)")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .keyboardShortcut(KeyEquivalent(Character("\\(index + 1)")), modifiers: .command)
+                HStack {
+                    Text("MacClip — Inserção Direta no Cursor")
+                        .font(.headline)
+                    Spacer()
+                    Toggle("Auto-Colar", isOn: $manager.autoPasteAtCursor)
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
                 }
+                Text("Clique em qualquer item (texto ou imagem) para colar diretamente onde está o cursor.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                TextField("Buscar no histórico (Cmd+F)...", text: $manager.searchQuery)
+                    .textFieldStyle(.roundedBorder)
+
                 Divider()
-                Button("Limpar Histórico") { manager.items.removeAll { !$0.isPinned } }
-                Button("Sair do MacClip") { NSApplication.shared.terminate(nil) }
+
+                if manager.filteredItems.isEmpty {
+                    Text("Nenhum item copiado ainda.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 8)
+                } else {
+                    ForEach(Array(manager.filteredItems.prefix(9).enumerated()), id: \\.element.id) { index, item in
+                        Button {
+                            // Colagem direta no cursor ao clicar
+                            manager.pasteDirectlyAtCursor(item)
+                        } label: {
+                            HStack {
+                                if let img = item.image {
+                                    Image(nsImage: img)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 28, height: 20)
+                                        .cornerRadius(3)
+                                } else {
+                                    Image(systemName: "doc.text")
+                                        .foregroundStyle(.blue)
+                                }
+                                Text(item.text ?? "Imagem (\\(Int(item.image?.size.width ?? 0))×\\(Int(item.image?.size.height ?? 0)))")
+                                    .lineLimit(1)
+                                Spacer()
+                                if item.isPinned {
+                                    Image(systemName: "pin.fill")
+                                        .foregroundStyle(.orange)
+                                        .font(.caption2)
+                                }
+                                Text("⌘\\(index + 1)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .keyboardShortcut(KeyEquivalent(Character("\\(index + 1)")), modifiers: .command)
+                    }
+                }
+
+                Divider()
+                HStack {
+                    Button("Limpar Histórico") { manager.items.removeAll { !$0.isPinned } }
+                    Spacer()
+                    Button("Sair") { NSApplication.shared.terminate(nil) }
+                }
             }
             .padding(10)
-            .frame(width: 380)
+            .frame(width: 400)
         }
         .menuBarExtraStyle(.window)
     }
 }`;
+

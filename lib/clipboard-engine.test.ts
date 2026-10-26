@@ -9,6 +9,7 @@ import {
   transformClipboardText,
   formatBytes,
   calculateTextStats,
+  insertTextAtCursor,
   type ClipboardItem,
 } from './clipboard-engine';
 
@@ -153,4 +154,23 @@ test('calculateTextStats computes characters, words, lines, and reading time acc
   assert.equal(longStats.readingTimeLabel, '1 min 15 s');
   assert.equal(longStats.progressPercent, 100);
 });
+
+test('insertTextAtCursor inserts or replaces text at cursor position accurately', () => {
+  const initial = 'Olá !';
+  // Insert 'Mundo' between 'Olá ' (index 4) and '!'
+  const res1 = insertTextAtCursor(initial, 'Mundo', 4, 4);
+  assert.equal(res1.result, 'Olá Mundo!');
+  assert.equal(res1.newCursorPos, 9);
+
+  // Replace selection 'Mundo' (indices 4 to 9) with 'macOS'
+  const res2 = insertTextAtCursor(res1.result, 'macOS', 4, 9);
+  assert.equal(res2.result, 'Olá macOS!');
+  assert.equal(res2.newCursorPos, 9);
+
+  // Appends cleanly when cursor is at end
+  const res3 = insertTextAtCursor('Texto', ' Final', 5, 5);
+  assert.equal(res3.result, 'Texto Final');
+  assert.equal(res3.newCursorPos, 11);
+});
+
 

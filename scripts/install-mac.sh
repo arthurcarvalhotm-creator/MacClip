@@ -37,12 +37,23 @@ struct ClipEntry: Identifiable, Equatable {
 final class PasteboardManager: ObservableObject {
     @Published var items: [ClipEntry] = []
     @Published var searchQuery: String = ""
+    @Published var autoPasteAtCursor: Bool = true
     private var lastChangeCount = NSPasteboard.general.changeCount
     private var timer: Timer?
 
     init() {
-        timer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkPasteboard() }
+        }
+        setupGlobalShortcut()
+    }
+
+    func setupGlobalShortcut() {
+        // Atalho global Option + V para ativar o MacClip sobre qualquer aplicativo no macOS
+        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { event in
+            if event.modifierFlags.contains(.option) && event.keyCode == 9 {
+                NSApp.activate(ignoringOtherApps: true)
+            }
         }
     }
 
@@ -77,10 +88,32 @@ final class PasteboardManager: ObservableObject {
         pb.clearContents()
         if let img = entry.image {
             pb.writeObjects([img])
+            if let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
+                pb.setData(png, forType: .png)
+            }
         } else if let text = entry.text {
             pb.setString(text, forType: .string)
         }
         lastChangeCount = pb.changeCount
+    }
+
+    /// Insere diretamente o item onde o cursor está no aplicativo ativo (auto-paste)
+    func pasteDirectlyAtCursor(_ entry: ClipEntry) {
+        copyToPasteboard(entry)
+
+        if autoPasteAtCursor {
+            NSApp.hide(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                let src = CGEventSource(stateID: .combinedSessionState)
+                let vKey: CGKeyCode = 9 // ANSI 'v'
+                let down = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: true)
+                down?.flags = .maskCommand
+                let up = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: false)
+                up?.flags = .maskCommand
+                down?.post(tap: .cghidEventTap)
+                up?.post(tap: .cghidEventTap)
+            }
+        }
     }
 }
 
@@ -92,16 +125,22 @@ struct MacClipNativeApp: App {
         MenuBarExtra("MacClip", systemImage: "paperclip") {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("MacClip — Histórico (Estilo Win+V / Maccy)")
+                    Text("MacClip — Colagem no Cursor")
                         .font(.headline)
                     Spacer()
-                    Text("\(manager.items.count) itens")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Toggle("Auto-Colar", isOn: $manager.autoPasteAtCursor)
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
                 }
+                Text("Clique em qualquer texto ou imagem para colar diretamente no cursor.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
                 TextField("Buscar no histórico (Cmd+F)...", text: $manager.searchQuery)
                     .textFieldStyle(.roundedBorder)
+
                 Divider()
+
                 if manager.filteredItems.isEmpty {
                     Text("Copie qualquer texto ou imagem (Cmd+C) para iniciar.")
                         .font(.caption)
@@ -109,30 +148,39 @@ struct MacClipNativeApp: App {
                         .padding(.vertical, 8)
                 } else {
                     ForEach(Array(manager.filteredItems.prefix(9).enumerated()), id: \.element.id) { index, item in
-                        HStack {
-                            Button {
-                                manager.copyToPasteboard(item)
-                            } label: {
-                                HStack {
-                                    if let img = item.image {
-                                        Image(nsImage: img)
-                                            .resizable()
-                                            .scaledToFit()
-                                            .frame(width: 28, height: 20)
-                                    }
-                                    Text(item.text ?? "Imagem (\(Int(item.image?.size.width ?? 0))×\(Int(item.image?.size.height ?? 0)))")
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text("⌘\(index + 1)")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
+                        Button {
+                            // Insere diretamente onde o cursor do mouse está
+                            manager.pasteDirectlyAtCursor(item)
+                        } label: {
+                            HStack {
+                                if let img = item.image {
+                                    Image(nsImage: img)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 28, height: 20)
+                                        .cornerRadius(3)
+                                } else {
+                                    Image(systemName: "doc.text")
+                                        .foregroundStyle(.blue)
                                 }
+                                Text(item.text ?? "Imagem (\(Int(item.image?.size.width ?? 0))×\(Int(item.image?.size.height ?? 0)))")
+                                    .lineLimit(1)
+                                Spacer()
+                                if item.isPinned {
+                                    Image(systemName: "pin.fill")
+                                        .foregroundStyle(.orange)
+                                        .font(.caption2)
+                                }
+                                Text("⌘\(index + 1)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
                             }
-                            .buttonStyle(.plain)
-                            .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
                         }
+                        .buttonStyle(.plain)
+                        .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
                     }
                 }
+
                 Divider()
                 HStack {
                     Button("Limpar Não Fixados") {

@@ -19,6 +19,9 @@ import {
   Layers,
   Apple,
   X,
+  Paperclip,
+  MousePointerClick,
+  Sparkles,
 } from 'lucide-react';
 import {
   type ClipboardItem,
@@ -29,6 +32,7 @@ import {
   upsertClipboardItem,
   formatRelativeTime,
   formatBytes,
+  insertTextAtCursor,
 } from '@/lib/clipboard-engine';
 import {INITIAL_CLIPBOARD_ITEMS, DEFAULT_IGNORED_APPS} from '@/lib/seed-data';
 import InspectorPane from '@/components/InspectorPane';
@@ -54,30 +58,53 @@ export default function MacClipPage() {
   const [isCaptureOpen, setIsCaptureOpen] = useState(false);
   const [isNativeMacOpen, setIsNativeMacOpen] = useState(false);
   const [isSpotlightOpen, setIsSpotlightOpen] = useState(false);
+  const [autoPasteAtCursor, setAutoPasteAtCursor] = useState(true);
+  const [isCursorPadOpen, setIsCursorPadOpen] = useState(true);
+
+  // Active Document / Cursor Target Pad state
+  const [testDocumentText, setTestDocumentText] = useState(
+    'Alvo do Cursor no macOS (Simulador de Notas / Editor):\n\nClique em qualquer posição deste texto para posicionar o cursor. Ao clicar em qualquer recorte de texto ou imagem à esquerda, ele será inserido diretamente aqui!'
+  );
+  const [testDocumentImages, setTestDocumentImages] = useState<
+    Array<{
+      id: string;
+      title: string;
+      content: string;
+      format: string;
+      width: number;
+      height: number;
+    }>
+  >([]);
+  const [cursorPos, setCursorPos] = useState({start: 220, end: 220});
+  const targetEditorRef = useRef<HTMLTextAreaElement | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Hydrate from localStorage on client mount
   useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(STORAGE_KEY_ITEMS);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setItems(parsed);
-          setSelectedId(parsed[0].id);
+    const timer = setTimeout(() => {
+      try {
+        const saved = window.localStorage.getItem(STORAGE_KEY_ITEMS);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setItems(parsed);
+            setSelectedId(parsed[0].id);
+          }
         }
-      }
-      const savedIgnored = window.localStorage.getItem(STORAGE_KEY_IGNORED);
-      if (savedIgnored) {
-        const parsedIgnored = JSON.parse(savedIgnored);
-        if (Array.isArray(parsedIgnored)) {
-          setIgnoredApps(parsedIgnored);
+        const savedIgnored = window.localStorage.getItem(STORAGE_KEY_IGNORED);
+        if (savedIgnored) {
+          const parsedIgnored = JSON.parse(savedIgnored);
+          if (Array.isArray(parsedIgnored)) {
+            setIgnoredApps(parsedIgnored);
+          }
         }
+      } catch {
+        // Ignore storage read errors
       }
-    } catch {
-      // Ignore storage read errors
-    }
+    }, 0);
+
+    return () => clearTimeout(timer);
   }, []);
 
   // Persist items & ignoredApps to localStorage
@@ -148,6 +175,46 @@ export default function MacClipPage() {
       }, 1600);
     },
     [showToast]
+  );
+
+  const handleInsertAtCursor = useCallback(
+    (item: ClipboardItem, customText?: string) => {
+      // 1. Copia para o clipboard do sistema
+      handleCopyItem(item, customText);
+
+      // 2. Insere diretamente na posição do cursor do documento/editor de teste
+      if (item.type === 'image') {
+        const newImg = {
+          id: `doc_img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          title: item.title,
+          content: item.content,
+          format: item.imageMeta?.format || 'PNG',
+          width: item.imageMeta?.width || 1280,
+          height: item.imageMeta?.height || 720,
+        };
+        setTestDocumentImages((prev) => [newImg, ...prev]);
+        showToast(`Imagem "${item.title.slice(0, 32)}" inserida diretamente no cursor!`);
+      } else {
+        const textToInsert = customText || item.content;
+        setTestDocumentText((prev) => {
+          const {start, end} = cursorPos;
+          const {result, newCursorPos} = insertTextAtCursor(prev, textToInsert, start, end);
+          setCursorPos({start: newCursorPos, end: newCursorPos});
+
+          // Restaura foco e seleção após a inserção
+          setTimeout(() => {
+            if (targetEditorRef.current) {
+              targetEditorRef.current.focus();
+              targetEditorRef.current.setSelectionRange(newCursorPos, newCursorPos);
+            }
+          }, 50);
+
+          return result;
+        });
+        showToast('Texto inserido diretamente na posição do cursor!');
+      }
+    },
+    [handleCopyItem, cursorPos, showToast]
   );
 
   const handleTogglePin = useCallback(
@@ -412,6 +479,66 @@ export default function MacClipPage() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#0F172A] text-slate-100">
+      {/* macOS Native Top Menu Bar Simulation */}
+      <div className="w-full bg-slate-950/90 backdrop-blur-md border-b border-slate-800/80 px-4 py-1.5 flex items-center justify-between text-xs text-slate-300 select-none z-30">
+        <div className="flex items-center gap-4">
+          <div className="flex items-center gap-1.5 font-semibold text-slate-100">
+            <Apple className="w-3.5 h-3.5 text-slate-200" />
+            <span className="text-xs font-bold tracking-tight">MacClip</span>
+          </div>
+          <div className="hidden sm:flex items-center gap-3 text-[11px] text-slate-400">
+            <span className="hover:text-slate-200 cursor-default">Arquivo</span>
+            <span className="hover:text-slate-200 cursor-default">Editar</span>
+            <span className="hover:text-slate-200 cursor-default">Histórico</span>
+            <span className="hover:text-slate-200 cursor-default">Janela</span>
+            <span className="hover:text-slate-200 cursor-default">Ajuda</span>
+          </div>
+        </div>
+
+        {/* Menu Bar Status Items & Quick Launchers (MenuBarExtra) */}
+        <div className="flex items-center gap-3 text-[11px]">
+          {/* Quick toggle for single-click direct cursor insertion */}
+          <button
+            type="button"
+            onClick={() => {
+              setAutoPasteAtCursor((prev) => !prev);
+              showToast(
+                !autoPasteAtCursor
+                  ? 'Inserção com 1 clique no cursor ATIVADA'
+                  : 'Inserção com 1 clique no cursor DESATIVADA'
+              );
+            }}
+            className={`flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border text-[11px] font-medium transition-colors cursor-pointer ${
+              autoPasteAtCursor
+                ? 'bg-emerald-950/60 text-emerald-300 border-emerald-500/40'
+                : 'bg-slate-900 text-slate-400 border-slate-700 hover:text-slate-200'
+            }`}
+            title="Ao clicar em qualquer recorte, ele é colado/inserido diretamente onde o cursor do mouse/teclado está"
+          >
+            <MousePointerClick className="w-3 h-3 text-emerald-400 shrink-0" />
+            <span className="hidden sm:inline">1 Clique = Colar no Cursor:</span>
+            <span className="font-semibold">{autoPasteAtCursor ? 'ON' : 'OFF'}</span>
+          </button>
+
+          {/* Menu Bar Extra Launcher: Open Floating Module from Menu Bar */}
+          <button
+            type="button"
+            onClick={() => setIsSpotlightOpen(true)}
+            className="flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-sky-950/60 hover:bg-sky-900/80 text-sky-300 border border-sky-500/40 transition-colors cursor-pointer"
+            title="Barra de Tarefas / Menu Bar do macOS: Abrir Módulo Flutuante Global"
+          >
+            <Paperclip className="w-3 h-3 text-sky-400" />
+            <span className="font-medium">Barra de Tarefas</span>
+            <span className="text-[10px] bg-sky-800/60 px-1 py-0.2 rounded font-mono">⌥V</span>
+          </button>
+
+          {/* macOS clock simulation */}
+          <div className="hidden md:flex items-center gap-2 text-slate-400 font-mono text-[11px] tabular-nums pl-1 border-l border-slate-800">
+            <span>Seg 10:42</span>
+          </div>
+        </div>
+      </div>
+
       {/* Top Bar Contract: Zone 1 Brand Wordmark — Zone 2 Navigation Links — Zone 3 Primary Action */}
       <header className="flex items-center justify-between gap-8 px-6 py-3.5 border-b border-slate-800 bg-[#0B1120]">
         {/* Zone 1: Single text element wordmark */}
@@ -735,6 +862,129 @@ export default function MacClipPage() {
             </div>
           )}
 
+          {/* Active Cursor Target Workspace (Simulates the active app / document on macOS) */}
+          <div className="bg-[#0D1424] border-b border-slate-800 p-3.5 space-y-2">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <MousePointerClick className="w-3.5 h-3.5 text-emerald-400" />
+                <span className="text-xs font-semibold text-slate-200">
+                  Alvo Ativo do Cursor (Simulador de Editor no macOS)
+                </span>
+                <span className="text-[10px] bg-emerald-950/80 text-emerald-300 border border-emerald-500/30 px-1.5 py-0.5 rounded font-mono">
+                  1 Clique = Inserir no Cursor
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsCursorPadOpen((prev) => !prev)}
+                  className="text-[11px] text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
+                >
+                  {isCursorPadOpen ? 'Ocultar' : 'Expandir'}
+                </button>
+              </div>
+            </div>
+
+            {isCursorPadOpen && (
+              <div className="space-y-2.5">
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  Posicione o cursor onde desejar no texto abaixo. Ao clicar em qualquer recorte de texto ou imagem no histórico, ele será inserido imediatamente onde está o cursor, dispensando atalhos de números ou novo copiar e colar!
+                </p>
+
+                <div className="relative">
+                  <textarea
+                    ref={targetEditorRef}
+                    value={testDocumentText}
+                    onChange={(e) => {
+                      setTestDocumentText(e.target.value);
+                      setCursorPos({
+                        start: e.target.selectionStart,
+                        end: e.target.selectionEnd,
+                      });
+                    }}
+                    onSelect={(e) => {
+                      const target = e.target as HTMLTextAreaElement;
+                      setCursorPos({
+                        start: target.selectionStart,
+                        end: target.selectionEnd,
+                      });
+                    }}
+                    onClick={(e) => {
+                      const target = e.target as HTMLTextAreaElement;
+                      setCursorPos({
+                        start: target.selectionStart,
+                        end: target.selectionEnd,
+                      });
+                    }}
+                    onKeyUp={(e) => {
+                      const target = e.target as HTMLTextAreaElement;
+                      setCursorPos({
+                        start: target.selectionStart,
+                        end: target.selectionEnd,
+                      });
+                    }}
+                    rows={3}
+                    className="w-full p-2.5 rounded-lg bg-[#080C14] border border-slate-700/80 text-xs text-slate-200 font-mono focus:outline-none focus:border-emerald-500 transition-colors resize-y"
+                    placeholder="Clique aqui para posicionar o cursor..."
+                  />
+                  <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono mt-1 px-1">
+                    <span>
+                      Cursor no caractere: <strong className="text-emerald-400">{cursorPos.start}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTestDocumentText('Texto limpo. Posicione o cursor aqui e clique em qualquer recorte: ');
+                        setTestDocumentImages([]);
+                        setCursorPos({start: 62, end: 62});
+                      }}
+                      className="text-slate-400 hover:text-rose-300 transition-colors cursor-pointer"
+                    >
+                      Limpar Editor
+                    </button>
+                  </div>
+                </div>
+
+                {/* Inserted Images stream at cursor */}
+                {testDocumentImages.length > 0 && (
+                  <div className="p-2 rounded-lg bg-[#080C14] border border-emerald-500/30 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-emerald-300 font-medium">
+                      <span>Imagens inseridas no cursor ({testDocumentImages.length}):</span>
+                      <button
+                        type="button"
+                        onClick={() => setTestDocumentImages([])}
+                        className="text-[10px] text-slate-400 hover:text-rose-300"
+                      >
+                        Limpar Imagens
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                      {testDocumentImages.map((img) => (
+                        <div
+                          key={img.id}
+                          className="relative group shrink-0 w-24 h-16 rounded-md overflow-hidden border border-emerald-500/50 bg-slate-900"
+                        >
+                          <img
+                            src={img.content}
+                            alt={img.title}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                          <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 transition-opacity p-1 text-[9px] text-slate-200 flex flex-col justify-end truncate">
+                            <span className="truncate">{img.title}</span>
+                            <span className="font-mono text-[8px] text-emerald-300">
+                              {img.width}×{img.height}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           {/* Privacy & Ignored Apps View vs Clipboard List View */}
           {activeCategory === 'rules' ? (
             <div className="p-5 space-y-5 overflow-y-auto flex-1">
@@ -864,7 +1114,12 @@ export default function MacClipPage() {
                       }}
                       role="option"
                       aria-selected={isSelected}
-                      onClick={() => setSelectedId(item.id)}
+                      onClick={() => {
+                        setSelectedId(item.id);
+                        if (autoPasteAtCursor) {
+                          handleInsertAtCursor(item);
+                        }
+                      }}
                       onDoubleClick={() => handleCopyItem(item)}
                       className={`group flex items-center justify-between gap-3 px-4 py-3 cursor-pointer transition-colors ${
                         isSelected
@@ -946,8 +1201,21 @@ export default function MacClipPage() {
                         </div>
                       </div>
 
-                      {/* Right Quick Actions (Pin, Delete & Copy Shortcut) */}
+                      {/* Right Quick Actions (Direct Insert at Cursor, Pin, Delete & Copy Shortcut) */}
                       <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleInsertAtCursor(item);
+                          }}
+                          aria-label={`Inserir ${item.title} no cursor`}
+                          title="Inserir diretamente onde está o cursor (sem Cmd+V)"
+                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-md bg-emerald-950/80 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-900 transition-colors cursor-pointer"
+                        >
+                          <MousePointerClick className="w-3 h-3" />
+                        </button>
+
                         <button
                           type="button"
                           onClick={(e) => {
@@ -1025,6 +1293,7 @@ export default function MacClipPage() {
             onTogglePin={handleTogglePin}
             onDelete={handleDeleteItem}
             onUpdateContent={handleUpdateContent}
+            onInsertAtCursor={handleInsertAtCursor}
           />
         </div>
       </div>
@@ -1052,6 +1321,8 @@ export default function MacClipPage() {
         copiedId={copiedId}
         onCopy={handleCopyItem}
         onTogglePin={handleTogglePin}
+        onInsertAtCursor={handleInsertAtCursor}
+        autoPasteAtCursor={autoPasteAtCursor}
       />
     </div>
   );

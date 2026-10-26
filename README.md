@@ -18,10 +18,16 @@ O **MacClip** resolve essa limitação trazendo:
 
 ## Principais Funcionalidades
 
+- **Inserção Imediata no Cursor com 1 Clique (Textos e Imagens)**:
+  - Ao clicar em qualquer item do histórico (ou no popup flutuante), o conteúdo é **inserido diretamente onde está o cursor do mouse/teclado**, eliminando completamente a necessidade de digitar atalhos de números (`Cmd + 1..9`) ou de ter que apertar `Cmd + V` novamente!
+  - Suporta tanto **textos e códigos** (inseridos na posição exata do caret) quanto **imagens** (coladas e inseridas no fluxo do documento ativo).
+- **Módulo Flutuante Global pela Barra de Menus do macOS (`MenuBarExtra` / `Option + V`)**:
+  - O MacClip fica residente na **barra de menus superior do Mac** (ícone de clipe), permitindo abrir a janela flutuante diretamente sobre qualquer aplicativo (Safari, VS Code, Slack, Pages, etc.), mesmo sem estar com a janela do MacClip em primeiro plano.
+  - Atalho global **`Option + V`** (ou `Cmd + K` no app) para invocação instantânea estilo `Windows + V`.
 - **Busca Rápida Fuzzy (`Cmd + F` / `Cmd + K`)**:
   - Encontre qualquer recorte digitando apenas fragmentos de palavras, nome do aplicativo de origem, código hexadecimal de cor ou até mesmo **textos contidos dentro de imagens (OCR / Live Text)**.
-- **Janela Flutuante Estilo `Windows + V` / Maccy (`Cmd + K`)**:
-  - Modo compacto sobreposto com lista rápida à esquerda e pré-visualização imediata à direita.
+- **Janela Flutuante Estilo `Windows + V` / Maccy (`Cmd + K` ou `Option + V`)**:
+  - Modo compacto sobreposto com lista rápida à esquerda e pré-visualização imediata à direita, com suporte a clique direto para colagem.
 - **Suporte Avançado a Imagens e Screenshots**:
   - Pré-visualização com controle de zoom (`50%` a `200%`), alternância de fundo de contraste (escuro, claro ou grade), leitura de resolução e peso do arquivo, **extração automática da paleta de cores dominantes** (clique para copiar o `#HEX`) e download direto.
   - Captura imediata ao pressionar `Cmd + V` em qualquer área da aplicação ou enviando arquivos do Mac.
@@ -33,8 +39,8 @@ O **MacClip** resolve essa limitação trazendo:
   - Limpeza de espaços extras, conversão para `MAIÚSCULAS`, `minúsculas`, `kebab-slug` e formatação automática de `JSON` (`Prettify`).
 - **Privacidade por Aplicativo (Ignore Rules)**:
   - Bloqueio configurável para ignorar recortes vindos de gerenciadores de senhas como *1Password*, *Acesso às Chaves (Keychain Access)*, *Bitwarden* e *KeePassXC*.
-- **Exportador Nativo Swift (`MenuBarExtra` + `NSPasteboard`)**:
-  - Inclui o código-fonte completo em SwiftUI/AppKit para compilar um utilitário nativo na barra de menus do macOS.
+- **Exportador Nativo Swift (`MenuBarExtra` + `CGEvent` Auto-Paste)**:
+  - Inclui código-fonte completo em SwiftUI/AppKit capaz de sintetizar eventos `CGEvent` para colar no app ativo com 1 clique (requer permissão em *Ajustes do Sistema > Privacidade e Segurança > Acessibilidade*).
 
 ---
 
