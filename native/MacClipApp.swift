@@ -1,0 +1,1328 @@
+import SwiftUI
+import AppKit
+import Carbon
+import ApplicationServices
+
+// MARK: - Data Models
+
+enum ClipContentType: String, Codable {
+    case text
+    case code
+    case url
+    case color
+    case image
+}
+
+struct ClipEntry: Identifiable, Equatable {
+    let id: UUID
+    var title: String
+    var text: String?
+    var image: NSImage?
+    var pngData: Data?
+    var contentType: ClipContentType
+    var sourceApp: String
+    var timestamp: Date
+    var isPinned: Bool
+    var copyCount: Int
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        text: String? = nil,
+        image: NSImage? = nil,
+        pngData: Data? = nil,
+        contentType: ClipContentType = .text,
+        sourceApp: String = "macOS",
+        timestamp: Date = .now,
+        isPinned: Bool = false,
+        copyCount: Int = 1
+    ) {
+        self.id = id
+        self.title = title
+        self.text = text
+        self.image = image
+        self.pngData = pngData
+        self.contentType = contentType
+        self.sourceApp = sourceApp
+        self.timestamp = timestamp
+        self.isPinned = isPinned
+        self.copyCount = copyCount
+    }
+
+    static func == (lhs: ClipEntry, rhs: ClipEntry) -> Bool {
+        lhs.id == rhs.id &&
+        lhs.title == rhs.title &&
+        lhs.text == rhs.text &&
+        lhs.isPinned == rhs.isPinned &&
+        lhs.copyCount == rhs.copyCount &&
+        lhs.timestamp == rhs.timestamp
+    }
+}
+
+struct PersistedClipEntry: Codable {
+    let id: UUID
+    let title: String
+    let text: String?
+    let pngBase64: String?
+    let contentType: ClipContentType
+    let sourceApp: String
+    let timestamp: Date
+    let isPinned: Bool
+    let copyCount: Int
+}
+
+enum PopupFilter: String, CaseIterable {
+    case all = "Todos"
+    case pinned = "Fixados"
+    case text = "Textos"
+    case image = "Imagens"
+}
+
+// MARK: - Non-Activating Floating Panel (Allows 1-click cursor insertion without stealing focus)
+
+final class FloatingClipPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    init(contentRect: NSRect) {
+        super.init(
+            contentRect: contentRect,
+            styleMask: [
+                .nonactivatingPanel,
+                .titled,
+                .closable,
+                .resizable,
+                .fullSizeContentView
+            ],
+            backing: .buffered,
+            defer: false
+        )
+
+        self.isFloatingPanel = true
+        self.level = .floating
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        self.titleVisibility = .hidden
+        self.titlebarAppearsTransparent = true
+        self.isMovableByWindowBackground = true
+        self.becomesKeyOnlyIfNeeded = true
+        self.hidesOnDeactivate = false
+        self.isReleasedWhenClosed = false
+        self.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 0.98)
+        self.hasShadow = true
+        self.minSize = NSSize(width: 340, height: 420)
+    }
+}
+
+// MARK: - Pasteboard & Cursor Insertion Manager
+
+@MainActor
+final class PasteboardManager: ObservableObject {
+    static let shared = PasteboardManager()
+
+    @Published var items: [ClipEntry] = []
+    @Published var searchQuery: String = ""
+    @Published var activeFilter: PopupFilter = .all
+    @Published var autoPasteAtCursor: Bool = true
+    @Published var keepPopupOpenAfterPaste: Bool = true
+    @Published var alwaysOnTop: Bool = true {
+        didSet {
+            AppDelegate.shared?.updatePanelLevel(alwaysOnTop: alwaysOnTop)
+        }
+    }
+    @Published var lastInsertedId: UUID? = nil
+    @Published var statusBanner: String? = nil
+    @Published var isAccessibilityGranted: Bool = AXIsProcessTrusted()
+    @Published var targetAppName: String = "Aplicativo Ativo"
+    @Published var targetAppIcon: NSImage? = nil
+    @Published var showQuickTestPad: Bool = false
+    @Published var testPadText: String = "Clique aqui ou em qualquer app do Mac (Notas, VS Code, Safari, WhatsApp) e depois clique em um item acima para inserir diretamente no cursor!"
+
+    private var lastChangeCount: Int = NSPasteboard.general.changeCount
+    private var lastActiveApp: NSRunningApplication? = nil
+    private var clipboardTimer: Timer?
+    private var ignoreInternalCopy: Bool = false
+    private let storageURL: URL
+
+    private let ignoredBundleIdentifiers: Set<String> = [
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.apple.keychainaccess",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc"
+    ]
+
+    init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let folder = appSupport.appendingPathComponent("MacClip", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        self.storageURL = folder.appendingPathComponent("history_v2.json")
+
+        loadHistory()
+        if items.isEmpty {
+            seedStarterItems()
+        }
+
+        captureCurrentPasteboardIfNeeded()
+        setupActiveAppTracking()
+        startMonitoring()
+    }
+
+    private func setupActiveAppTracking() {
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            updateLastActiveApp(front)
+        }
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let self = self else { return }
+            if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+               app.bundleIdentifier != Bundle.main.bundleIdentifier {
+                Task { @MainActor in
+                    self.updateLastActiveApp(app)
+                }
+            }
+        }
+    }
+
+    private func updateLastActiveApp(_ app: NSRunningApplication) {
+        self.lastActiveApp = app
+        self.targetAppName = app.localizedName ?? "Aplicativo Ativo"
+        self.targetAppIcon = app.icon
+    }
+
+    private func startMonitoring() {
+        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self else { return }
+                self.checkPasteboard()
+                self.isAccessibilityGranted = AXIsProcessTrusted()
+                if let front = NSWorkspace.shared.frontmostApplication,
+                   front.bundleIdentifier != Bundle.main.bundleIdentifier {
+                    self.updateLastActiveApp(front)
+                }
+            }
+        }
+    }
+
+    func requestAccessibilityPermission(promptUser: Bool = true) {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: promptUser] as CFDictionary
+        let trusted = AXIsProcessTrustedWithOptions(options)
+        self.isAccessibilityGranted = trusted
+        if !trusted && promptUser {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    var filteredItems: [ClipEntry] {
+        let categoryFiltered = items.filter { entry in
+            switch activeFilter {
+            case .all: return true
+            case .pinned: return entry.isPinned
+            case .text: return entry.contentType != .image
+            case .image: return entry.contentType == .image
+            }
+        }
+
+        let sorted = categoryFiltered.sorted {
+            if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+            return $0.timestamp > $1.timestamp
+        }
+
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return sorted }
+
+        return sorted.filter { entry in
+            if entry.title.localizedCaseInsensitiveContains(query) { return true }
+            if let text = entry.text, text.localizedCaseInsensitiveContains(query) { return true }
+            if entry.sourceApp.localizedCaseInsensitiveContains(query) { return true }
+            return false
+        }
+    }
+
+    private func detectType(for text: String) -> ClipContentType {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.range(of: #"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"#, options: .regularExpression) != nil {
+            return .color
+        }
+        if trimmed.range(of: #"^https?://[^\s]+$"#, options: .regularExpression) != nil, !trimmed.contains("\n") {
+            return .url
+        }
+        if trimmed.contains("func ") || trimmed.contains("import ") || trimmed.contains("const ") || trimmed.contains("SELECT ") || (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) {
+            return .code
+        }
+        return .text
+    }
+
+    private func makeTitle(for text: String) -> String {
+        let firstLine = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: .newlines)
+            .first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? "Texto Copiado"
+        let clean = firstLine.trimmingCharacters(in: .whitespaces)
+        if clean.count <= 68 { return clean }
+        return String(clean.prefix(68)) + "…"
+    }
+
+    private func captureCurrentPasteboardIfNeeded() {
+        let pb = NSPasteboard.general
+        if let str = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !str.isEmpty {
+            if !items.contains(where: { $0.text == str }) {
+                let type = detectType(for: str)
+                let entry = ClipEntry(
+                    title: makeTitle(for: str),
+                    text: str,
+                    contentType: type,
+                    sourceApp: lastActiveApp?.localizedName ?? "macOS Clipboard",
+                    timestamp: .now
+                )
+                items.insert(entry, at: 0)
+                saveHistory()
+            }
+        }
+    }
+
+    func checkPasteboard() {
+        let pb = NSPasteboard.general
+        guard pb.changeCount != lastChangeCount else { return }
+        lastChangeCount = pb.changeCount
+
+        if ignoreInternalCopy {
+            ignoreInternalCopy = false
+            return
+        }
+
+        if let front = NSWorkspace.shared.frontmostApplication,
+           let bundleId = front.bundleIdentifier,
+           ignoredBundleIdentifiers.contains(bundleId) {
+            return
+        }
+
+        let sourceName = lastActiveApp?.localizedName ?? NSWorkspace.shared.frontmostApplication?.localizedName ?? "macOS"
+
+        // 1. Check for copied text first if string exists and no raw image data is primary
+        if let str = pb.string(forType: .string),
+           !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           pb.data(forType: .png) == nil && pb.data(forType: .tiff) == nil {
+            upsertTextItem(str, sourceApp: sourceName)
+            return
+        }
+
+        // 2. Check for copied image (screenshot, browser copy image, preview, etc.)
+        if let img = NSImage(pasteboard: pb), img.size.width > 1 && img.size.height > 1 {
+            let pngData = extractPNGData(from: img, pasteboard: pb)
+            let w = Int(img.size.width)
+            let h = Int(img.size.height)
+            let entry = ClipEntry(
+                title: "Imagem (\(w)×\(h) px)",
+                text: nil,
+                image: img,
+                pngData: pngData,
+                contentType: .image,
+                sourceApp: sourceName,
+                timestamp: .now
+            )
+            items.insert(entry, at: 0)
+            trimAndSave()
+            return
+        }
+
+        // 3. Fallback to string
+        if let str = pb.string(forType: .string),
+           !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            upsertTextItem(str, sourceApp: sourceName)
+        }
+    }
+
+    private func upsertTextItem(_ rawText: String, sourceApp: String) {
+        let trimmed = rawText.trimmingCharacters(in: .newlines)
+        guard !trimmed.isEmpty else { return }
+
+        if let existingIdx = items.firstIndex(where: { $0.text == rawText }) {
+            var existing = items.remove(at: existingIdx)
+            existing.timestamp = .now
+            existing.copyCount += 1
+            existing.sourceApp = sourceApp
+            items.insert(existing, at: 0)
+        } else {
+            let entry = ClipEntry(
+                title: makeTitle(for: rawText),
+                text: rawText,
+                contentType: detectType(for: rawText),
+                sourceApp: sourceApp,
+                timestamp: .now
+            )
+            items.insert(entry, at: 0)
+        }
+        trimAndSave()
+    }
+
+    private func extractPNGData(from image: NSImage, pasteboard: NSPasteboard) -> Data? {
+        if let directPng = pasteboard.data(forType: .png) {
+            return directPng
+        }
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff) else { return nil }
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    func copyToPasteboard(_ entry: ClipEntry, showNotification: Bool = true) {
+        ignoreInternalCopy = true
+        let pb = NSPasteboard.general
+        pb.clearContents()
+
+        if entry.contentType == .image, let img = entry.image {
+            if let png = entry.pngData {
+                pb.setData(png, forType: .png)
+            }
+            if let tiff = img.tiffRepresentation {
+                pb.setData(tiff, forType: .tiff)
+            }
+            pb.writeObjects([img])
+        } else if let text = entry.text {
+            pb.setString(text, forType: .string)
+        }
+
+        lastChangeCount = pb.changeCount
+
+        if let idx = items.firstIndex(where: { $0.id == entry.id }) {
+            items[idx].copyCount += 1
+        }
+
+        if showNotification {
+            showBanner("Copiado para a área de transferência!")
+        }
+    }
+
+    /// 1-Click Direct Insertion at the active cursor on macOS (without needing Cmd+1..9 or Cmd+V)
+    func pasteDirectlyAtCursor(_ entry: ClipEntry) {
+        copyToPasteboard(entry, showNotification: false)
+        lastInsertedId = entry.id
+
+        // Also insert into internal quick test pad if it is open
+        if showQuickTestPad, let text = entry.text {
+            if testPadText.hasSuffix(" ") || testPadText.isEmpty {
+                testPadText += text
+            } else {
+                testPadText += "\n" + text
+            }
+        }
+
+        guard autoPasteAtCursor else {
+            showBanner("Copiado! (Ative '1 Clique = Colar' para inserir direto)")
+            return
+        }
+
+        let targetApp = self.lastActiveApp
+
+        if !keepPopupOpenAfterPaste {
+            AppDelegate.shared?.hidePopupPanel()
+        } else {
+            AppDelegate.shared?.resignPanelKeyFocus()
+        }
+
+        // Reactivate the target application where the user's cursor is positioned
+        if let targetApp = targetApp, targetApp.bundleIdentifier != Bundle.main.bundleIdentifier {
+            targetApp.activate()
+        } else {
+            NSApp.deactivate()
+        }
+
+        let appLabel = targetApp?.localizedName ?? "cursor ativo"
+        showBanner("✓ Inserido em \(appLabel)!")
+
+        // Synthesize Cmd+V after target app regains key focus
+        let delay: TimeInterval = (NSWorkspace.shared.frontmostApplication?.processIdentifier == targetApp?.processIdentifier) ? 0.04 : 0.09
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self else { return }
+            self.synthesizeCommandV(targetPid: targetApp?.processIdentifier)
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+            if self?.lastInsertedId == entry.id {
+                self?.lastInsertedId = nil
+            }
+        }
+    }
+
+    private func synthesizeCommandV(targetPid: pid_t?) {
+        if AXIsProcessTrusted() {
+            let src = CGEventSource(stateID: .combinedSessionState)
+            let cmdKey: CGKeyCode = 0x37 // kVK_Command
+            let vKey: CGKeyCode = 0x09   // kVK_ANSI_V
+            if let cmdDown = CGEvent(keyboardEventSource: src, virtualKey: cmdKey, keyDown: true),
+               let vDown = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: true),
+               let vUp = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: false),
+               let cmdUp = CGEvent(keyboardEventSource: src, virtualKey: cmdKey, keyDown: false) {
+                cmdDown.flags = .maskCommand
+                vDown.flags = .maskCommand
+                vUp.flags = .maskCommand
+                cmdDown.post(tap: .cghidEventTap)
+                vDown.post(tap: .cghidEventTap)
+                vUp.post(tap: .cghidEventTap)
+                cmdUp.post(tap: .cghidEventTap)
+                return
+            }
+        }
+
+        // Fallback via System Events AppleScript if CGEvent is not yet trusted
+        let scriptSource = """
+        tell application "System Events"
+            keystroke "v" using command down
+        end tell
+        """
+        if let script = NSAppleScript(source: scriptSource) {
+            var errorDict: NSDictionary? = nil
+            script.executeAndReturnError(&errorDict)
+            if errorDict != nil && !AXIsProcessTrusted() {
+                requestAccessibilityPermission(promptUser: true)
+            }
+        } else if !AXIsProcessTrusted() {
+            requestAccessibilityPermission(promptUser: true)
+        }
+    }
+
+    func togglePin(_ id: UUID) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        items[idx].isPinned.toggle()
+        let pinned = items[idx].isPinned
+        showBanner(pinned ? "📌 Fixado no topo" : "Desafixado")
+        saveHistory()
+    }
+
+    func deleteItem(_ id: UUID) {
+        items.removeAll { $0.id == id }
+        saveHistory()
+    }
+
+    func clearUnpinned() {
+        items.removeAll { !$0.isPinned }
+        showBanner("Itens não fixados removidos")
+        saveHistory()
+    }
+
+    func showBanner(_ message: String) {
+        statusBanner = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            if self?.statusBanner == message {
+                self?.statusBanner = nil
+            }
+        }
+    }
+
+    private func trimAndSave() {
+        if items.count > 120 {
+            let pinned = items.filter { $0.isPinned }
+            let unpinned = items.filter { !$0.isPinned }.prefix(100)
+            items = pinned + unpinned
+        }
+        saveHistory()
+        AppDelegate.shared?.updateMenuBarCount(items.count)
+    }
+
+    private func saveHistory() {
+        let persisted: [PersistedClipEntry] = items.prefix(80).map { entry in
+            let b64 = entry.pngData?.base64EncodedString()
+            return PersistedClipEntry(
+                id: entry.id,
+                title: entry.title,
+                text: entry.text,
+                pngBase64: b64,
+                contentType: entry.contentType,
+                sourceApp: entry.sourceApp,
+                timestamp: entry.timestamp,
+                isPinned: entry.isPinned,
+                copyCount: entry.copyCount
+            )
+        }
+        if let data = try? JSONEncoder().encode(persisted) {
+            try? data.write(to: storageURL, options: .atomic)
+        }
+    }
+
+    private func loadHistory() {
+        guard let data = try? Data(contentsOf: storageURL),
+              let decoded = try? JSONDecoder().decode([PersistedClipEntry].self, from: data) else {
+            return
+        }
+        self.items = decoded.map { p in
+            var nsImg: NSImage? = nil
+            var rawData: Data? = nil
+            if let b64 = p.pngBase64, let d = Data(base64Encoded: b64) {
+                rawData = d
+                nsImg = NSImage(data: d)
+            }
+            return ClipEntry(
+                id: p.id,
+                title: p.title,
+                text: p.text,
+                image: nsImg,
+                pngData: rawData,
+                contentType: p.contentType,
+                sourceApp: p.sourceApp,
+                timestamp: p.timestamp,
+                isPinned: p.isPinned,
+                copyCount: p.copyCount
+            )
+        }
+    }
+
+    private func seedStarterItems() {
+        let sampleImg = Self.createSampleBadgeImage()
+        let samplePng = sampleImg.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }
+
+        items = [
+            ClipEntry(
+                title: "Bem-vindo ao MacClip! Clique aqui para inserir este texto direto no cursor.",
+                text: "Bem-vindo ao MacClip! Clique aqui para inserir este texto direto no cursor.",
+                contentType: .text,
+                sourceApp: "MacClip",
+                timestamp: Date(),
+                isPinned: true
+            ),
+            ClipEntry(
+                title: "Imagem Demo MacClip (Clique para colar a imagem direto no cursor)",
+                text: nil,
+                image: sampleImg,
+                pngData: samplePng,
+                contentType: .image,
+                sourceApp: "MacClip Preview",
+                timestamp: Date().addingTimeInterval(-30),
+                isPinned: true
+            ),
+            ClipEntry(
+                title: "git status && git log --oneline -n 5",
+                text: "git status && git log --oneline -n 5",
+                contentType: .code,
+                sourceApp: "Terminal",
+                timestamp: Date().addingTimeInterval(-90),
+                isPinned: false
+            ),
+            ClipEntry(
+                title: "https://github.com/arthurcarvalhotm-creator/MacClip",
+                text: "https://github.com/arthurcarvalhotm-creator/MacClip",
+                contentType: .url,
+                sourceApp: "Safari",
+                timestamp: Date().addingTimeInterval(-180),
+                isPinned: false
+            )
+        ]
+        saveHistory()
+    }
+
+    private static func createSampleBadgeImage() -> NSImage {
+        let size = NSSize(width: 320, height: 140)
+        let img = NSImage(size: size)
+        img.lockFocus()
+
+        NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0).setFill()
+        NSBezierPath(roundedRect: NSRect(origin: .zero, size: size), xRadius: 12, yRadius: 12).fill()
+
+        NSColor(calibratedRed: 0.02, green: 0.52, blue: 0.78, alpha: 1.0).setStroke()
+        let border = NSBezierPath(roundedRect: NSRect(x: 2, y: 2, width: size.width - 4, height: size.height - 4), xRadius: 10, yRadius: 10)
+        border.lineWidth = 2
+        border.stroke()
+
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.boldSystemFont(ofSize: 18),
+            .foregroundColor: NSColor.white
+        ]
+        let subAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: NSColor(calibratedRed: 0.22, green: 0.74, blue: 0.97, alpha: 1.0)
+        ]
+
+        NSString(string: "📎 MacClip — Auto-Paste").draw(at: NSPoint(x: 24, y: 80), withAttributes: titleAttrs)
+        NSString(string: "1 Clique = Inserir Imagem no Cursor").draw(at: NSPoint(x: 24, y: 46), withAttributes: subAttrs)
+
+        img.unlockFocus()
+        return img
+    }
+}
+
+// MARK: - Compact Floating Pop-up View (SwiftUI)
+
+struct CompactPopupView: View {
+    @ObservedObject var manager: PasteboardManager
+    @State private var hoveredId: UUID? = nil
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topHeaderSection
+            Divider().overlay(Color.white.opacity(0.1))
+            statusBannerSection
+            itemsListSection
+            quickTestSection
+            Divider().overlay(Color.white.opacity(0.1))
+            footerSection
+        }
+        .frame(minWidth: 360, idealWidth: 400, minHeight: 440, idealHeight: 510)
+        .background(Color(red: 0.06, green: 0.09, blue: 0.16))
+        .preferredColorScheme(.dark)
+    }
+
+    private var topHeaderSection: some View {
+        VStack(spacing: 6) {
+            titleRowView
+            if !manager.isAccessibilityGranted {
+                accessibilityBannerView
+            }
+            searchBarView
+            filterBarView
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 26)
+        .padding(.bottom, 8)
+        .background(Color(red: 0.05, green: 0.08, blue: 0.14))
+    }
+
+    private var titleRowView: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "paperclip.circle.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.22, green: 0.74, blue: 0.97))
+
+                Text("MacClip")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+
+            HStack(spacing: 4) {
+                if let icon = manager.targetAppIcon {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .frame(width: 13, height: 13)
+                } else {
+                    Image(systemName: "cursorarrow.click")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.green)
+                }
+                Text("Inserir em: \(manager.targetAppName)")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color(white: 0.88))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Color.white.opacity(0.08))
+            .clipShape(Capsule())
+
+            Spacer()
+
+            Button {
+                manager.keepPopupOpenAfterPaste.toggle()
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: manager.keepPopupOpenAfterPaste ? "pin.fill" : "pip.exit")
+                        .font(.system(size: 10))
+                    Text(manager.keepPopupOpenAfterPaste ? "Fixo" : "Auto-Fechar")
+                        .font(.system(size: 10, weight: .medium))
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(manager.keepPopupOpenAfterPaste ? Color.blue.opacity(0.28) : Color.white.opacity(0.08))
+                .foregroundStyle(manager.keepPopupOpenAfterPaste ? Color(red: 0.5, green: 0.85, blue: 1.0) : Color(white: 0.75))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .help("Fixo: mantém o pop-up aberto ao clicar nos itens. Auto-Fechar: recolhe para a barra de tarefas após inserir.")
+        }
+    }
+
+    private var accessibilityBannerView: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.yellow)
+                .font(.system(size: 12))
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Ative a Acessibilidade para colar com 1 clique")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                Text("Necessário no macOS para inserir direto no cursor de outros apps.")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(Color(white: 0.78))
+            }
+            Spacer()
+            Button("Ativar Agora") {
+                manager.requestAccessibilityPermission(promptUser: true)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.mini)
+        }
+        .padding(8)
+        .background(Color.orange.opacity(0.18))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var searchBarView: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11))
+                .foregroundStyle(Color(white: 0.55))
+            TextField("Buscar texto ou imagem...", text: $manager.searchQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(.white)
+            if !manager.searchQuery.isEmpty {
+                Button {
+                    manager.searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(white: 0.6))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color.black.opacity(0.35))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+    }
+
+    private var filterBarView: some View {
+        HStack(spacing: 4) {
+            ForEach(PopupFilter.allCases, id: \.self) { filter in
+                let isSelected = manager.activeFilter == filter
+                Button {
+                    manager.activeFilter = filter
+                } label: {
+                    Text(filter.rawValue)
+                        .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(isSelected ? Color(red: 0.02, green: 0.52, blue: 0.78) : Color.white.opacity(0.05))
+                        .foregroundStyle(isSelected ? .white : Color(white: 0.72))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer()
+
+            Button {
+                manager.autoPasteAtCursor.toggle()
+            } label: {
+                HStack(spacing: 3) {
+                    Circle()
+                        .fill(manager.autoPasteAtCursor ? Color.green : Color.gray)
+                        .frame(width: 6, height: 6)
+                    Text("1 Clique = Inserir")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(
+                            manager.autoPasteAtCursor
+                                ? Color(red: 0.4, green: 0.92, blue: 0.65)
+                                : Color(white: 0.6)
+                        )
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(Color.white.opacity(0.05))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
+    private var statusBannerSection: some View {
+        if let banner = manager.statusBanner {
+            HStack {
+                Text(banner)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color(red: 0.45, green: 0.95, blue: 0.7))
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(Color.green.opacity(0.14))
+        }
+    }
+
+    @ViewBuilder
+    private var itemsListSection: some View {
+        if manager.filteredItems.isEmpty {
+            VStack(spacing: 8) {
+                Spacer()
+                Image(systemName: "doc.on.clipboard")
+                    .font(.system(size: 26))
+                    .foregroundStyle(Color(white: 0.45))
+                Text("Nenhum recorte encontrado")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color(white: 0.8))
+                Text("Copie qualquer texto ou imagem (Cmd+C) no Mac para aparecer aqui automaticamente.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color(white: 0.55))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 4) {
+                    ForEach(manager.filteredItems) { item in
+                        itemRowView(item: item)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+            }
+        }
+    }
+
+    private func itemRowView(item: ClipEntry) -> some View {
+        let isHovered = hoveredId == item.id
+        let isInserted = manager.lastInsertedId == item.id
+        let rowBg = isInserted
+            ? Color.green.opacity(0.18)
+            : (isHovered ? Color.white.opacity(0.10) : Color.white.opacity(0.03))
+        let rowBorder = isInserted
+            ? Color.green.opacity(0.5)
+            : (isHovered ? Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.45) : Color.clear)
+
+        return HStack(spacing: 9) {
+            itemThumbnailView(item: item)
+            itemTextInfoView(item: item)
+            Spacer(minLength: 4)
+            itemActionsView(item: item, isHovered: isHovered, isInserted: isInserted)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 8).fill(rowBg))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(rowBorder, lineWidth: 1))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            manager.pasteDirectlyAtCursor(item)
+        }
+        .onHover { hovering in
+            if hovering {
+                hoveredId = item.id
+            } else if hoveredId == item.id {
+                hoveredId = nil
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func itemThumbnailView(item: ClipEntry) -> some View {
+        if item.contentType == .image, let nsImg = item.image {
+            Image(nsImage: nsImg)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 42, height: 32)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(Color.white.opacity(0.2), lineWidth: 1)
+                )
+        } else if item.contentType == .color, let hex = item.text {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color(nsColor: NSColor(hexString: hex) ?? .systemBlue))
+                .frame(width: 28, height: 28)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.white.opacity(0.25), lineWidth: 1)
+                )
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.white.opacity(0.07))
+                    .frame(width: 28, height: 28)
+                Image(systemName: iconName(for: item.contentType))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(iconColor(for: item.contentType))
+            }
+        }
+    }
+
+    private func itemTextInfoView(item: ClipEntry) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                if item.isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.orange)
+                }
+                Text(item.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+
+            HStack(spacing: 5) {
+                Text(item.sourceApp)
+                Text("·")
+                if item.contentType == .image, let img = item.image {
+                    Text("Imagem \(Int(img.size.width))×\(Int(img.size.height))")
+                } else if let text = item.text {
+                    Text("\(text.count) carac.")
+                }
+            }
+            .font(.system(size: 10))
+            .foregroundStyle(Color(white: 0.55))
+            .lineLimit(1)
+        }
+    }
+
+    private func itemActionsView(item: ClipEntry, isHovered: Bool, isInserted: Bool) -> some View {
+        let badgeBg = isInserted
+            ? Color.green.opacity(0.85)
+            : (isHovered ? Color(red: 0.05, green: 0.65, blue: 0.45) : Color.white.opacity(0.09))
+
+        return HStack(spacing: 4) {
+            if isHovered {
+                Button {
+                    manager.togglePin(item.id)
+                } label: {
+                    Image(systemName: item.isPinned ? "pin.slash.fill" : "pin")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(item.isPinned ? .orange : Color(white: 0.75))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .help(item.isPinned ? "Desafixar" : "Fixar no topo")
+
+                Button {
+                    manager.deleteItem(item.id)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color(red: 0.95, green: 0.45, blue: 0.45))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .help("Remover item")
+            }
+
+            Text(isInserted ? "Inserido ✓" : "Inserir")
+                .font(.system(size: 10.5, weight: .semibold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(badgeBg)
+                .foregroundStyle(.white)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+        }
+    }
+
+    @ViewBuilder
+    private var quickTestSection: some View {
+        if manager.showQuickTestPad {
+            Divider().overlay(Color.white.opacity(0.1))
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Área de Teste Rápido de Cursor")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.4, green: 0.92, blue: 0.65))
+                    Spacer()
+                    Button("Limpar") {
+                        manager.testPadText = ""
+                    }
+                    .font(.system(size: 9.5))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color(white: 0.6))
+                }
+                TextEditor(text: $manager.testPadText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(height: 54)
+                    .scrollContentBackground(.hidden)
+                    .padding(4)
+                    .background(Color.black.opacity(0.4))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color(red: 0.05, green: 0.08, blue: 0.14))
+        }
+    }
+
+    private var footerSection: some View {
+        HStack(spacing: 10) {
+            Text("\(manager.filteredItems.count) itens · Atalho: ⌥V")
+                .font(.system(size: 10))
+                .foregroundStyle(Color(white: 0.55))
+
+            Spacer()
+
+            Button(manager.showQuickTestPad ? "Ocultar Teste" : "Testar Aqui") {
+                manager.showQuickTestPad.toggle()
+            }
+            .font(.system(size: 10, weight: .medium))
+            .buttonStyle(.plain)
+            .foregroundStyle(Color(red: 0.22, green: 0.74, blue: 0.97))
+
+            Button("Limpar") {
+                manager.clearUnpinned()
+            }
+            .font(.system(size: 10, weight: .medium))
+            .buttonStyle(.plain)
+            .foregroundStyle(Color(white: 0.7))
+
+            Button("Sair") {
+                NSApplication.shared.terminate(nil)
+            }
+            .font(.system(size: 10, weight: .medium))
+            .buttonStyle(.plain)
+            .foregroundStyle(Color(red: 0.95, green: 0.45, blue: 0.45))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color(red: 0.04, green: 0.06, blue: 0.11))
+    }
+
+    private func iconName(for type: ClipContentType) -> String {
+        switch type {
+        case .code: return "chevron.left.forwardslash.chevron.right"
+        case .url: return "link"
+        case .color: return "paintpalette.fill"
+        case .image: return "photo"
+        case .text: return "doc.text"
+        }
+    }
+
+    private func iconColor(for type: ClipContentType) -> Color {
+        switch type {
+        case .code: return Color(red: 0.22, green: 0.74, blue: 0.97)
+        case .url: return Color(red: 0.2, green: 0.85, blue: 0.6)
+        case .color: return .orange
+        case .image: return .purple
+        case .text: return Color(white: 0.75)
+        }
+    }
+}
+
+extension NSColor {
+    convenience init?(hexString: String) {
+        let hex = hexString.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var int = UInt64()
+        guard Scanner(string: hex).scanHexInt64(&int) else { return nil }
+        let r, g, b: UInt64
+        switch hex.count {
+        case 3:
+            (r, g, b) = ((int >> 8) * 17, (int >> 4 & 0xF) * 17, (int & 0xF) * 17)
+        case 6:
+            (r, g, b) = (int >> 16, int >> 8 & 0xFF, int & 0xFF)
+        default:
+            return nil
+        }
+        self.init(
+            calibratedRed: CGFloat(r) / 255,
+            green: CGFloat(g) / 255,
+            blue: CGFloat(b) / 255,
+            alpha: 1.0
+        )
+    }
+}
+
+// MARK: - AppDelegate (Status Bar Item + Non-Activating Floating Popup + Global HotKey)
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    static weak var shared: AppDelegate?
+
+    private var statusItem: NSStatusItem!
+    private var popupPanel: FloatingClipPanel!
+    private var hotKeyRefOptionV: EventHotKeyRef?
+    private var hotKeyRefCmdShiftV: EventHotKeyRef?
+    private var hasPositionedInitially = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Self.shared = self
+
+        // Run as accessory so clicking inside our non-activating panel never steals focus from the user's active app
+        NSApp.setActivationPolicy(.accessory)
+
+        setupStatusBarItem()
+        setupFloatingPanel()
+        setupGlobalHotKeys()
+
+        // Open compact popup immediately upon launch so the user sees it right away
+        showPopupPanel(nearStatusItem: true)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showPopupPanel(nearStatusItem: false)
+        return true
+    }
+
+    private func setupStatusBarItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            let img = NSImage(systemSymbolName: "paperclip", accessibilityDescription: "MacClip")
+            img?.isTemplate = true
+            button.image = img
+            button.imagePosition = .imageLeading
+            button.title = "MacClip"
+            button.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+            button.target = self
+            button.action = #selector(handleStatusBarClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+    }
+
+    func updateMenuBarCount(_ count: Int) {
+        if let button = statusItem?.button {
+            button.title = " \(count)"
+        }
+    }
+
+    @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp {
+            let menu = NSMenu()
+            menu.addItem(NSMenuItem(title: "Abrir/Fechar Pop-up (⌥V)", action: #selector(togglePopupFromMenu), keyEquivalent: ""))
+            menu.addItem(NSMenuItem.separator())
+            menu.addItem(NSMenuItem(title: "Ativar Permissão Auto-Colar...", action: #selector(openAccessibilitySettings), keyEquivalent: ""))
+            menu.addItem(NSMenuItem(title: "Limpar Itens Não Fixados", action: #selector(clearUnpinnedFromMenu), keyEquivalent: ""))
+            menu.addItem(NSMenuItem.separator())
+            menu.addItem(NSMenuItem(title: "Sair do MacClip", action: #selector(quitApp), keyEquivalent: "q"))
+            for item in menu.items { item.target = self }
+            statusItem.menu = menu
+            statusItem.button?.performClick(nil)
+            statusItem.menu = nil
+        } else {
+            togglePopupPanel()
+        }
+    }
+
+    @objc private func togglePopupFromMenu() {
+        togglePopupPanel()
+    }
+
+    @objc private func openAccessibilitySettings() {
+        PasteboardManager.shared.requestAccessibilityPermission(promptUser: true)
+    }
+
+    @objc private func clearUnpinnedFromMenu() {
+        PasteboardManager.shared.clearUnpinned()
+    }
+
+    @objc private func quitApp() {
+        NSApplication.shared.terminate(nil)
+    }
+
+    private func setupFloatingPanel() {
+        let panelRect = NSRect(x: 0, y: 0, width: 400, height: 510)
+        popupPanel = FloatingClipPanel(contentRect: panelRect)
+        let rootView = CompactPopupView(manager: PasteboardManager.shared)
+        popupPanel.contentView = NSHostingView(rootView: rootView)
+        updateMenuBarCount(PasteboardManager.shared.items.count)
+    }
+
+    func updatePanelLevel(alwaysOnTop: Bool) {
+        popupPanel?.level = alwaysOnTop ? .floating : .normal
+    }
+
+    func togglePopupPanel() {
+        if popupPanel.isVisible {
+            hidePopupPanel()
+        } else {
+            showPopupPanel(nearStatusItem: true)
+        }
+    }
+
+    func showPopupPanel(nearStatusItem: Bool) {
+        if !hasPositionedInitially || nearStatusItem {
+            if let buttonWindow = statusItem.button?.window {
+                let buttonFrame = buttonWindow.frame
+                let x = max(16, min(buttonFrame.midX - popupPanel.frame.width / 2, (NSScreen.main?.visibleFrame.maxX ?? 1200) - popupPanel.frame.width - 16))
+                let y = buttonFrame.minY - popupPanel.frame.height - 6
+                popupPanel.setFrameOrigin(NSPoint(x: x, y: y))
+                hasPositionedInitially = true
+            } else if let screen = NSScreen.main {
+                let visible = screen.visibleFrame
+                let x = visible.maxX - popupPanel.frame.width - 24
+                let y = visible.maxY - popupPanel.frame.height - 16
+                popupPanel.setFrameOrigin(NSPoint(x: x, y: y))
+                hasPositionedInitially = true
+            }
+        }
+        popupPanel.orderFrontRegardless()
+    }
+
+    func hidePopupPanel() {
+        popupPanel.orderOut(nil)
+    }
+
+    func resignPanelKeyFocus() {
+        popupPanel.makeFirstResponder(nil)
+        popupPanel.resignKey()
+    }
+
+    private func setupGlobalHotKeys() {
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+
+        let handler: EventHandlerUPP = { _, _, _ in
+            DispatchQueue.main.async {
+                AppDelegate.shared?.togglePopupPanel()
+            }
+            return noErr
+        }
+
+        InstallEventHandler(
+            GetApplicationEventTarget(),
+            handler,
+            1,
+            &eventType,
+            nil,
+            nil
+        )
+
+        // Register Option + V (keyCode 9 = 'v')
+        let hotKeyID1 = EventHotKeyID(signature: OSType(0x4D434C50), id: 1)
+        RegisterEventHotKey(
+            UInt32(kVK_ANSI_V),
+            UInt32(optionKey),
+            hotKeyID1,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRefOptionV
+        )
+
+        // Register Command + Shift + V as secondary shortcut
+        let hotKeyID2 = EventHotKeyID(signature: OSType(0x4D434C50), id: 2)
+        RegisterEventHotKey(
+            UInt32(kVK_ANSI_V),
+            UInt32(cmdKey | shiftKey),
+            hotKeyID2,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRefCmdShiftV
+        )
+    }
+}
+
+// MARK: - Application Entry Point
+
+@main
+struct MacClipNativeMain {
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+}

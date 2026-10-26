@@ -120,15 +120,11 @@ export default function InspectorPane({
             <span aria-hidden="true">·</span>
             <span className="whitespace-nowrap">{formatRelativeTime(item.lastCopiedAt)}</span>
             <span aria-hidden="true">·</span>
-            <span className="whitespace-nowrap">{item.copyCount}x copiado</span>
-            {shortcutIndex !== null && shortcutIndex >= 1 && shortcutIndex <= 9 && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="text-sky-400 font-semibold whitespace-nowrap">
-                  Atalho Cmd+{shortcutIndex}
-                </span>
-              </>
-            )}
+            <span className="whitespace-nowrap">{item.copyCount}x utilizado</span>
+            <span aria-hidden="true">·</span>
+            <span className="text-emerald-400 font-semibold whitespace-nowrap">
+              1 Clique = Inserir no Cursor
+            </span>
           </div>
           <h2 className="text-lg font-semibold text-slate-100 leading-snug break-words">
             {item.title}

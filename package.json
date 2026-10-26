@@ -7,7 +7,9 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
-    "clean": "next clean"
+    "clean": "next clean",
+    "mac:build": "bash ./scripts/install-mac.sh",
+    "mac:open": "open ../MacClip-darwin-x64/MacClip.app || open ./build/MacClip.app"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
