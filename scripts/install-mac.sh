@@ -20,13 +20,20 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SWIFT_SRC="$PROJECT_ROOT/native/MacClipApp.swift"
-
-BUILD_APP="$PROJECT_ROOT/build/MacClip.app"
-BUILD_DIR="$BUILD_APP/Contents"
 STANDALONE_DIR="$(cd "$PROJECT_ROOT/.." && pwd)/MacClip-darwin-x64"
-STANDALONE_APP="$STANDALONE_DIR/MacClip.app"
 
-rm -rf "$BUILD_APP"
+# Mantem apenas UM pacote .app canonico para evitar conflito de CDHash/caminho no TCC (Acessibilidade) do macOS
+rm -rf "$PROJECT_ROOT/build"
+
+if [[ -d "$STANDALONE_DIR" ]]; then
+  TARGET_APP="$STANDALONE_DIR/MacClip.app"
+else
+  mkdir -p "$PROJECT_ROOT/build"
+  TARGET_APP="$PROJECT_ROOT/build/MacClip.app"
+fi
+
+BUILD_DIR="$TARGET_APP/Contents"
+rm -rf "$TARGET_APP"
 mkdir -p "$BUILD_DIR/MacOS"
 mkdir -p "$BUILD_DIR/Resources"
 
@@ -52,17 +59,17 @@ cat << 'EOF' > "$BUILD_DIR/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.5.0</string>
+    <string>2.5.2</string>
     <key>CFBundleVersion</key>
-    <string>250</string>
+    <string>252</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>LSMultipleInstancesProhibited</key>
+    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
-    <key>NSAppleEventsUsageDescription</key>
-    <string>O MacClip precisa enviar o comando de colagem automática para inserir textos e imagens diretamente na posição do cursor.</string>
 </dict>
 </plist>
 EOF
@@ -86,29 +93,15 @@ swiftc \
 chmod +x "$BUILD_DIR/MacOS/MacClip"
 
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - --identifier "com.macclip.clipboard" "$BUILD_APP" >/dev/null 2>&1 || true
+  codesign --force --deep --sign - --identifier "com.macclip.clipboard" "$TARGET_APP" >/dev/null 2>&1 || true
 fi
 
-# Atualiza tambem a pasta standalone MacClip-darwin-x64 se existir no diretorio pai
-if [[ -d "$STANDALONE_DIR" ]]; then
-  rm -rf "$STANDALONE_APP"
-  cp -R "$BUILD_APP" "$STANDALONE_APP"
-  if command -v codesign >/dev/null 2>&1; then
-    codesign --force --deep --sign - --identifier "com.macclip.clipboard" "$STANDALONE_APP" >/dev/null 2>&1 || true
-  fi
-  echo "✅ Pacote standalone atualizado em: $STANDALONE_APP"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "$LSREGISTER" ]]; then
+  "$LSREGISTER" -f "$TARGET_APP" >/dev/null 2>&1 || true
 fi
 
-if [[ -w "/Applications" ]]; then
-  rm -rf "/Applications/MacClip.app"
-  cp -R "$BUILD_APP" "/Applications/MacClip.app"
-  echo "✅ MacClip.app instalado com sucesso em /Applications/MacClip.app!"
-else
-  echo "✅ Pacote gerado em: $BUILD_APP"
-fi
-
+echo "✅ Aplicativo standalone pronto em: $TARGET_APP"
 echo ""
-echo "Pronto! Para abrir o MacClip:"
-echo "  open \"$STANDALONE_APP\""
-echo "ou:"
-echo "  open \"$BUILD_APP\""
+echo "Para abrir o MacClip:"
+echo "  open \"$TARGET_APP\""

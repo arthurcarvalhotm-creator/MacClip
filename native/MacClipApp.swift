@@ -132,6 +132,7 @@ final class PasteboardManager: ObservableObject {
     @Published var lastInsertedId: UUID? = nil
     @Published var statusBanner: String? = nil
     @Published var isAccessibilityGranted: Bool = AXIsProcessTrusted()
+    @Published var bannerDismissed: Bool = UserDefaults.standard.bool(forKey: "macclip_ax_banner_dismissed_v3")
     @Published var targetAppName: String = "Aplicativo Ativo"
     @Published var targetAppIcon: NSImage? = nil
     @Published var showQuickTestPad: Bool = false
@@ -148,7 +149,8 @@ final class PasteboardManager: ObservableObject {
         "com.agilebits.onepassword7",
         "com.apple.keychainaccess",
         "com.bitwarden.desktop",
-        "org.keepassxc.keepassxc"
+        "org.keepassxc.keepassxc",
+        "com.apple.systempreferences"
     ]
 
     init() {
@@ -157,6 +159,7 @@ final class PasteboardManager: ObservableObject {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         self.storageURL = folder.appendingPathComponent("history_v2.json")
 
+        syncTCCForCurrentBinaryIfNeeded()
         loadHistory()
         if items.isEmpty {
             seedStarterItems()
@@ -167,9 +170,30 @@ final class PasteboardManager: ObservableObject {
         startMonitoring()
     }
 
+    /// Cleans up stale CDHash in macOS TCC database once when a new binary is compiled
+    private func syncTCCForCurrentBinaryIfNeeded() {
+        let execPath = Bundle.main.executablePath ?? ""
+        let modTime = (try? FileManager.default.attributesOfItem(atPath: execPath)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let currentBuildSig = "sig_\(Int(modTime))"
+        let sigKey = "macclip_tcc_build_sig_v3"
+
+        if UserDefaults.standard.string(forKey: sigKey) != currentBuildSig {
+            UserDefaults.standard.set(currentBuildSig, forKey: sigKey)
+            if !AXIsProcessTrusted() {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+                proc.arguments = ["reset", "Accessibility", Bundle.main.bundleIdentifier ?? "com.macclip.clipboard"]
+                try? proc.run()
+                proc.waitUntilExit()
+            }
+        }
+        self.isAccessibilityGranted = AXIsProcessTrusted()
+    }
+
     private func setupActiveAppTracking() {
         if let front = NSWorkspace.shared.frontmostApplication,
-           front.bundleIdentifier != Bundle.main.bundleIdentifier {
+           front.bundleIdentifier != Bundle.main.bundleIdentifier,
+           front.bundleIdentifier != "com.apple.systempreferences" {
             updateLastActiveApp(front)
         }
 
@@ -182,7 +206,10 @@ final class PasteboardManager: ObservableObject {
             if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                app.bundleIdentifier != Bundle.main.bundleIdentifier {
                 Task { @MainActor in
-                    self.updateLastActiveApp(app)
+                    self.isAccessibilityGranted = AXIsProcessTrusted()
+                    if app.bundleIdentifier != "com.apple.systempreferences" {
+                        self.updateLastActiveApp(app)
+                    }
                 }
             }
         }
@@ -199,9 +226,13 @@ final class PasteboardManager: ObservableObject {
             Task { @MainActor in
                 guard let self = self else { return }
                 self.checkPasteboard()
-                self.isAccessibilityGranted = AXIsProcessTrusted()
+                let trusted = AXIsProcessTrusted()
+                if trusted != self.isAccessibilityGranted {
+                    self.isAccessibilityGranted = trusted
+                }
                 if let front = NSWorkspace.shared.frontmostApplication,
-                   front.bundleIdentifier != Bundle.main.bundleIdentifier {
+                   front.bundleIdentifier != Bundle.main.bundleIdentifier,
+                   front.bundleIdentifier != "com.apple.systempreferences" {
                     self.updateLastActiveApp(front)
                 }
             }
@@ -209,14 +240,30 @@ final class PasteboardManager: ObservableObject {
     }
 
     func requestAccessibilityPermission(promptUser: Bool = true) {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: promptUser] as CFDictionary
-        let trusted = AXIsProcessTrustedWithOptions(options)
+        let trusted = AXIsProcessTrusted()
         self.isAccessibilityGranted = trusted
-        if !trusted && promptUser {
+        guard !trusted else { return }
+
+        if promptUser {
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
                 NSWorkspace.shared.open(url)
             }
         }
+    }
+
+    func confirmPermissionAndReload() {
+        UserDefaults.standard.set(true, forKey: "macclip_ax_banner_dismissed_v3")
+        self.bannerDismissed = true
+        self.isAccessibilityGranted = AXIsProcessTrusted()
+        // Relaunch app cleanly so macOS WindowServer attaches the new Accessibility token to the fresh process
+        let bundlePath = Bundle.main.bundlePath
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
+        task.arguments = ["-c", "sleep 0.25 && open \"\(bundlePath)\""]
+        try? task.run()
+        NSApplication.shared.terminate(nil)
     }
 
     var filteredItems: [ClipEntry] {
@@ -452,39 +499,22 @@ final class PasteboardManager: ObservableObject {
     }
 
     private func synthesizeCommandV(targetPid: pid_t?) {
-        if AXIsProcessTrusted() {
-            let src = CGEventSource(stateID: .combinedSessionState)
-            let cmdKey: CGKeyCode = 0x37 // kVK_Command
-            let vKey: CGKeyCode = 0x09   // kVK_ANSI_V
-            if let cmdDown = CGEvent(keyboardEventSource: src, virtualKey: cmdKey, keyDown: true),
-               let vDown = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: true),
-               let vUp = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: false),
-               let cmdUp = CGEvent(keyboardEventSource: src, virtualKey: cmdKey, keyDown: false) {
-                cmdDown.flags = .maskCommand
-                vDown.flags = .maskCommand
-                vUp.flags = .maskCommand
-                cmdDown.post(tap: .cghidEventTap)
-                vDown.post(tap: .cghidEventTap)
-                vUp.post(tap: .cghidEventTap)
-                cmdUp.post(tap: .cghidEventTap)
-                return
-            }
-        }
-
-        // Fallback via System Events AppleScript if CGEvent is not yet trusted
-        let scriptSource = """
-        tell application "System Events"
-            keystroke "v" using command down
-        end tell
-        """
-        if let script = NSAppleScript(source: scriptSource) {
-            var errorDict: NSDictionary? = nil
-            script.executeAndReturnError(&errorDict)
-            if errorDict != nil && !AXIsProcessTrusted() {
-                requestAccessibilityPermission(promptUser: true)
-            }
-        } else if !AXIsProcessTrusted() {
-            requestAccessibilityPermission(promptUser: true)
+        // Post Cmd+V directly via CGEvent without calling AXIsProcessTrustedWithOptions(prompt: true) or System Events,
+        // so macOS never pops up repeated permission alerts when clicking items.
+        let src = CGEventSource(stateID: .hidSystemState) ?? CGEventSource(stateID: .combinedSessionState)
+        let cmdKey: CGKeyCode = 0x37 // kVK_Command
+        let vKey: CGKeyCode = 0x09   // kVK_ANSI_V
+        if let cmdDown = CGEvent(keyboardEventSource: src, virtualKey: cmdKey, keyDown: true),
+           let vDown = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: true),
+           let vUp = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: false),
+           let cmdUp = CGEvent(keyboardEventSource: src, virtualKey: cmdKey, keyDown: false) {
+            cmdDown.flags = .maskCommand
+            vDown.flags = .maskCommand
+            vUp.flags = .maskCommand
+            cmdDown.post(tap: .cghidEventTap)
+            vDown.post(tap: .cghidEventTap)
+            vUp.post(tap: .cghidEventTap)
+            cmdUp.post(tap: .cghidEventTap)
         }
     }
 
@@ -670,7 +700,7 @@ struct CompactPopupView: View {
     private var topHeaderSection: some View {
         VStack(spacing: 6) {
             titleRowView
-            if !manager.isAccessibilityGranted {
+            if !manager.isAccessibilityGranted && !manager.bannerDismissed {
                 accessibilityBannerView
             }
             searchBarView
@@ -737,31 +767,37 @@ struct CompactPopupView: View {
     }
 
     private var accessibilityBannerView: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.yellow)
+        HStack(spacing: 6) {
+            Image(systemName: "checkmark.shield.fill")
+                .foregroundStyle(.orange)
                 .font(.system(size: 12))
             VStack(alignment: .leading, spacing: 1) {
-                Text("Ative a Acessibilidade para colar com 1 clique")
-                    .font(.system(size: 11, weight: .semibold))
+                Text("Permissão de Auto-Colar (Acessibilidade)")
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.white)
-                Text("Necessário no macOS para inserir direto no cursor de outros apps.")
+                Text("Após ativar nos Ajustes, clique em 'Já Liberei ✓'")
                     .font(.system(size: 9.5))
                     .foregroundStyle(Color(white: 0.78))
             }
             Spacer()
-            Button("Ativar Agora") {
+            Button("Ajustes") {
                 manager.requestAccessibilityPermission(promptUser: true)
             }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+
+            Button("Já Liberei ✓") {
+                manager.confirmPermissionAndReload()
+            }
             .buttonStyle(.borderedProminent)
-            .tint(.orange)
+            .tint(.green)
             .controlSize(.mini)
         }
-        .padding(8)
-        .background(Color.orange.opacity(0.18))
+        .padding(7)
+        .background(Color.orange.opacity(0.16))
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+                .stroke(Color.orange.opacity(0.4), lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
@@ -1148,6 +1184,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
+
+        // Terminate any older running MacClip instances so stale binaries in RAM never conflict with TCC permissions
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        for app in NSWorkspace.shared.runningApplications {
+            if app.processIdentifier != myPid,
+               (app.localizedName == "MacClip" || app.bundleIdentifier == Bundle.main.bundleIdentifier) {
+                app.forceTerminate()
+            }
+        }
 
         // Run as accessory so clicking inside our non-activating panel never steals focus from the user's active app
         NSApp.setActivationPolicy(.accessory)
