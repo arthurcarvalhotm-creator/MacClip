@@ -84,6 +84,23 @@ final class FloatingClipPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    override func cancelOperation(_ sender: Any?) {
+        AppDelegate.shared?.hidePopupPanel()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { // ESC key
+            AppDelegate.shared?.hidePopupPanel()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func orderOut(_ sender: Any?) {
+        AppDelegate.shared?.stopOutsideClickMonitoring()
+        super.orderOut(sender)
+    }
+
     init(contentRect: NSRect) {
         super.init(
             contentRect: contentRect,
@@ -123,7 +140,17 @@ final class PasteboardManager: ObservableObject {
     @Published var searchQuery: String = ""
     @Published var activeFilter: PopupFilter = .all
     @Published var autoPasteAtCursor: Bool = true
-    @Published var keepPopupOpenAfterPaste: Bool = true
+    @Published var keepPopupOpenAfterPaste: Bool = {
+        if UserDefaults.standard.object(forKey: "macclip_keep_open_after_paste") == nil {
+            return false // Por padrão, Auto-Fechar (fecha ao colar e ao clicar fora)
+        }
+        return UserDefaults.standard.bool(forKey: "macclip_keep_open_after_paste")
+    }() {
+        didSet {
+            UserDefaults.standard.set(keepPopupOpenAfterPaste, forKey: "macclip_keep_open_after_paste")
+            showBanner(keepPopupOpenAfterPaste ? "Modo Fixo: pop-up permanecerá aberto na tela" : "Auto-Fechar: fechará ao colar ou clicar fora")
+        }
+    }
     @Published var startMinimized: Bool = {
         if UserDefaults.standard.object(forKey: "macclip_start_minimized") == nil {
             return true // Por padrão, inicia minimizado em segundo plano na barra de tarefas
@@ -792,7 +819,7 @@ struct CompactPopupView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(.plain)
-            .help("Fixo: mantém o pop-up aberto ao clicar nos itens. Auto-Fechar: recolhe para a barra de tarefas após inserir.")
+            .help("Fixo: mantém o pop-up fixo na tela. Auto-Fechar: fecha automaticamente ao colar ou clicar fora.")
         }
     }
 
@@ -1211,6 +1238,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKeyRefOptionV: EventHotKeyRef?
     private var hotKeyRefCmdShiftV: EventHotKeyRef?
     private var hasPositionedInitially = false
+    private var outsideClickGlobalMonitor: Any?
+    private var outsideClickLocalMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
@@ -1272,7 +1301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let minItem = NSMenuItem(title: "Iniciar Minimizado em Segundo Plano", action: #selector(toggleStartMinimizedFromMenu), keyEquivalent: "")
             minItem.state = PasteboardManager.shared.startMinimized ? .on : .off
             menu.addItem(minItem)
-            let keepOpenItem = NSMenuItem(title: "Manter Pop-up Aberto Após Colar", action: #selector(toggleKeepOpenFromMenu), keyEquivalent: "")
+            let keepOpenItem = NSMenuItem(title: "Manter Pop-up Aberto na Tela (Fixo)", action: #selector(toggleKeepOpenFromMenu), keyEquivalent: "")
             keepOpenItem.state = PasteboardManager.shared.keepPopupOpenAfterPaste ? .on : .off
             menu.addItem(keepOpenItem)
             menu.addItem(NSMenuItem.separator())
@@ -1350,10 +1379,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         popupPanel.orderFrontRegardless()
+        startOutsideClickMonitoring()
     }
 
     func hidePopupPanel() {
+        stopOutsideClickMonitoring()
         popupPanel.orderOut(nil)
+    }
+
+    func startOutsideClickMonitoring() {
+        stopOutsideClickMonitoring()
+
+        outsideClickGlobalMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            guard let self = self, self.popupPanel.isVisible else { return }
+            let mouseLoc = NSEvent.mouseLocation
+            if self.popupPanel.frame.contains(mouseLoc) {
+                return
+            }
+            if !PasteboardManager.shared.keepPopupOpenAfterPaste {
+                DispatchQueue.main.async {
+                    self.hidePopupPanel()
+                }
+            }
+        }
+
+        outsideClickLocalMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] event in
+            guard let self = self, self.popupPanel.isVisible else { return event }
+            let mouseLoc = NSEvent.mouseLocation
+            if self.popupPanel.frame.contains(mouseLoc) {
+                return event
+            }
+            if let btn = self.statusItem?.button, let win = btn.window {
+                if win.frame.contains(mouseLoc) {
+                    return event
+                }
+            }
+            if !PasteboardManager.shared.keepPopupOpenAfterPaste {
+                DispatchQueue.main.async {
+                    self.hidePopupPanel()
+                }
+            }
+            return event
+        }
+    }
+
+    func stopOutsideClickMonitoring() {
+        if let monitor = outsideClickGlobalMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickGlobalMonitor = nil
+        }
+        if let monitor = outsideClickLocalMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickLocalMonitor = nil
+        }
     }
 
     func resignPanelKeyFocus() {
