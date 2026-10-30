@@ -104,9 +104,13 @@ if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - --identifier "com.macclip.clipboard" "$STANDALONE_DIR/MacClip.app" >/dev/null 2>&1 || true
 fi
 
-if [[ -w "/Applications/MacClip.app" ]] && [[ -w "/Applications" ]]; then
-  rm -rf "/Applications/MacClip.app" 2>/dev/null || true
-  cp -R "$TARGET_APP" "/Applications/MacClip.app" 2>/dev/null || true
+if [[ -d "/Applications/MacClip.app" ]]; then
+  if [[ -w "/Applications" ]]; then
+    rm -rf "/Applications/MacClip.app" 2>/dev/null || true
+    cp -R "$TARGET_APP" "/Applications/MacClip.app" 2>/dev/null || true
+  elif [[ -w "/Applications/MacClip.app" ]]; then
+    cp -R "$TARGET_APP/" "/Applications/MacClip.app/" 2>/dev/null || true
+  fi
   if command -v codesign >/dev/null 2>&1; then
     codesign --force --deep --sign - --identifier "com.macclip.clipboard" "/Applications/MacClip.app" >/dev/null 2>&1 || true
   fi
