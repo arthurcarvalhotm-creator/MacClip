@@ -13,21 +13,21 @@ O **MacClip** é um gerenciador avançado, leve e nativo de histórico da área 
   - Suporte completo a **textos formatados, blocos de código, URLs, cores hexadecimais** e **imagens/screenshots** (com gravação simultânea de formatos `PNG`, `TIFF` e `NSImage` no `NSPasteboard`).
 
 - **Fechamento Automático ao Clicar Fora ou Tecla `Esc`**:
-  - Se você abrir o pop-up e decidir não colar nada, basta **clicar em qualquer outro lugar** (em outra janela, na mesa/desktop, no dock ou no navegador) ou pressionar **`Esc`**: o pop-up recolhe imediatamente, sem necessidade de acionar o atalho novamente.
+  - Se você abrir o pop-up e decidir não colar nada, basta **clicar em qualquer outro lugar fora do pop-up** (em outra janela de aplicativo, na mesa/desktop, no dock ou no navegador) ou pressionar **`Esc`**: o pop-up se fecha imediatamente, sem necessidade de acionar o atalho novamente.
 
 - **Modos Flexíveis: Auto-Fechar vs. Modo Fixo (Persistente)**:
-  - **Auto-Fechar (Padrão)**: O pop-up fecha automaticamente assim que você clica em um item para inseri-lo no cursor ou quando clica fora.
+  - **Auto-Fechar (Padrão)**: O pop-up fecha automaticamente assim que você clica em um item para inseri-lo no cursor ou quando clica fora dele.
   - **Modo Fixo**: Mantém o pop-up fixo e visível na tela enquanto você cola vários itens consecutivamente ou consulta anotações.
   - Alternável com 1 clique no botão **Auto-Fechar / Fixo** no topo da janela ou pelo menu do botão direito no ícone da barra de menus. A preferência é salva automaticamente no sistema (`UserDefaults`).
 
 - **Janela Flutuante Não-Ativadora (`FloatingClipPanel` / `NSPanel`)**:
   - Desenvolvida em Swift nativo com `styleMask: .nonactivatingPanel` e rastreamento em tempo real da aplicação em primeiro plano (`NSWorkspace.didActivateApplicationNotification`).
-  - O pop-up nunca rouba o foco nem desativa o cursor do aplicativo onde você está trabalhando (VS Code, Notas, Safari, Chrome, Slack, Word, Terminal, WhatsApp, etc.).
+  - O pop-up nunca rouba o foco nem desativa o cursor do aplicativo onde você está digitando (VS Code, Notas, Safari, Chrome, Slack, Word, Terminal, WhatsApp, etc.).
 
 - **Acesso Rápido via Barra de Menus (Menu Bar) e Atalhos Globais**:
   - Residente permanente na barra de menus superior do macOS (ícone `📎 MacClip` com contador de recortes).
   - Atalhos globais nativos via Carbon:
-    - **`Option + V` (`⌥V`)**: Alterna a exibição do pop-up.
+    - **`Option + V` (`⌥V`)**: Alterna a exibição do pop-up sobre qualquer aplicativo ou espaço.
     - **`Command + Shift + V` (`⌘⇧V`)**: Atalho secundário alternativo.
 
 - **Inicialização Oculta em Segundo Plano (Boot / Login Items)**:
@@ -36,47 +36,55 @@ O **MacClip** é um gerenciador avançado, leve e nativo de histórico da área 
 
 ---
 
-## 🚀 Como Executar e Instalar no macOS
+## 🚀 Instalação e Execução no macOS
 
-### Opção 1: Aplicativo Standalone Nativo (`.app` — Recomendado)
+### 1. Clonar o Repositório
 
-O pacote standalone nativo é compilado diretamente com `swiftc` em Swift 5 / AppKit / SwiftUI, com consumo mínimo de memória RAM e sem dependência de processos Node.js:
+```bash
+git clone https://github.com/arthurcarvalhotm-creator/MacClip.git
+cd MacClip
+```
 
-1. **Localização Padrão do Aplicativo:**
-   O executável está disponível e sincronizado nos seguintes caminhos:
-   - `/Applications/MacClip.app` *(Recomendado para uso cotidiano)*
-   - `/Users/arthurc/Documents/Projetos/MacClip-darwin-x64/MacClip.app`
-   - `/Users/arthurc/Documents/Projetos/MacClip/build/MacClip.app`
+### 2. Compilar e Instalar (1 Comando)
 
-2. **Como Iniciar o MacClip:**
-   ```bash
-   open /Applications/MacClip.app
-   ```
-   *(Ou abra pelo **Spotlight** (`Cmd + Barra de Espaço`) digitando **MacClip**, ou pelo Finder em **Aplicativos**).*
+Execute o instalador nativo. Ele compilará o código Swift otimizado, assinará o binário (`codesign`) e instalará o aplicativo diretamente na pasta padrão de aplicativos do macOS:
 
-3. **Como Configurar para Iniciar Junto com o Mac em Segundo Plano:**
-   - Abra os **Ajustes do Sistema** do macOS.
-   - Acesse **Geral → Itens de Início e Extensões**.
-   - Na seção **Abrir no Início de Sessão**, clique no botão `+` e selecione `/Applications/MacClip.app`.
-   - No topo do pop-up do MacClip, verifique se o botão está marcado como **Minimizado** (cor roxa). Pronto: ao ligar o computador, ele ficará na barra de menus sem abrir o pop-up na tela.
+```bash
+./scripts/install-mac.sh
+```
 
-4. **Para Recompilar e Atualizar a Aplicação a Qualquer Momento:**
-   ```bash
-   cd /Users/arthurc/Documents/Projetos/MacClip
-   ./scripts/install-mac.sh
-   ```
-   *O script compila o código-fonte nativo, aplica a assinatura de código (`codesign`), registra o bundle no LaunchServices (`lsregister`) e atualiza automaticamente `/Applications/MacClip.app` e `MacClip-darwin-x64/MacClip.app`.*
+*(O script instala o aplicativo em `/Applications/MacClip.app` e cria uma cópia local em `build/MacClip.app`).*
+
+### 3. Abrir o MacClip
+
+```bash
+open /Applications/MacClip.app
+```
+
+*(Ou abra pelo **Spotlight** pressionando `Cmd + Barra de Espaço` e digitando **MacClip**, ou pelo Finder na pasta **Aplicativos**).*
 
 ---
 
-## 🔒 Permissão de Acessibilidade (Auto-Colar)
+## ⚙️ Início Automático com o Mac (Boot / Segundo Plano)
 
-Para que o MacClip consiga sintetizar a inserção direta no cursor de outras aplicações sem roubar o foco, o macOS requer permissão de **Acessibilidade**:
+Para que o MacClip esteja sempre pronto na barra de menus ao ligar o computador:
 
-1. Ao abrir o aplicativo pela primeira vez, será exibido um aviso solicitando permissão.
+1. Abra os **Ajustes do Sistema** do macOS.
+2. Acesse **Geral → Itens de Início e Extensões**.
+3. Na seção **Abrir no Início de Sessão**, clique no botão `+` e selecione `/Applications/MacClip.app`.
+4. No pop-up do MacClip, verifique se o botão no topo está marcado como **Minimizado** (destaque roxo).
+5. Pronto: o MacClip iniciará silencioso na barra de menus superior ao ligar o Mac, sem abrir o pop-up na tela até que você pressione `⌥V`.
+
+---
+
+## 🔒 Permissão de Acessibilidade (Auto-Colar no Cursor)
+
+Para que o MacClip consiga colar diretamente na posição do cursor em outras aplicações sem roubar o foco, o macOS requer permissão de **Acessibilidade**:
+
+1. Ao abrir o aplicativo pela primeira vez, será solicitado acesso de acessibilidade.
 2. Acesse: **Ajustes do Sistema → Privacidade e Segurança → Acessibilidade**.
 3. Ative a chave ao lado de **MacClip**.
-4. No pop-up do MacClip, clique no botão verde **"Já Liberei ✓"** (o app recarregará a assinatura TCC e não pedirá permissão novamente).
+4. No pop-up do MacClip, clique no botão verde **"Já Liberei ✓"** (a permissão é validada e não será solicitada novamente).
 
 ---
 
@@ -85,7 +93,7 @@ Para que o MacClip consiga sintetizar a inserção direta no cursor de outras ap
 | Ação | Como Acionar |
 | :--- | :--- |
 | **Abrir / Fechar Pop-up** | Pressione `Option + V` (`⌥V`), `Cmd + Shift + V` (`⌘⇧V`) ou clique no ícone da barra de menus |
-| **Fechar Pop-up** | Pressione `Esc` ou clique em qualquer lugar fora da janela (mesa, outro app) |
+| **Fechar Pop-up** | Pressione `Esc` ou clique em qualquer lugar fora da janela (mesa/desktop, outro app) |
 | **Inserir no Cursor** | Dê **1 clique** sobre qualquer item do histórico (texto ou imagem) |
 | **Fixar Item no Topo** | Passe o mouse sobre o item e clique no ícone de pino 📌 |
 | **Remover Item** | Passe o mouse sobre o item e clique no ícone de lixeira 🗑️ |
@@ -95,12 +103,11 @@ Para que o MacClip consiga sintetizar a inserção direta no cursor de outras ap
 
 ---
 
-## 🌐 Opção 2: Interface Web / Next.js Local (Opcional)
+## 🌐 Opção Alternativa: Interface Web / Next.js Local (Opcional)
 
 Se desejar executar a versão com interface web Next.js e sincronização local via `/api/macos`:
 
 ```bash
-cd /Users/arthurc/Documents/Projetos/MacClip
 npm install
 npm run dev
 ```
@@ -111,8 +118,9 @@ Acesse [http://localhost:3000](http://localhost:3000). A interface abre no **Mod
 
 ## 🧪 Testes Automatizados
 
-Para executar os testes do motor de busca difusa (*fuzzy search*), detecção de conteúdo e cálculo de posição de cursor:
+Para executar os testes automatizados do motor de busca difusa (*fuzzy search*), detecção de conteúdo e cálculo de posição de cursor:
 
 ```bash
-npx --yes tsx --test lib/clipboard-engine.test.ts
+npm test
 ```
+*(Executa a suíte de testes unitários nativa com `node:test` validando todas as regras do motor do MacClip).*

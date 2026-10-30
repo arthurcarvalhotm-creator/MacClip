@@ -11,7 +11,7 @@ import {
   calculateTextStats,
   insertTextAtCursor,
   type ClipboardItem,
-} from './clipboard-engine';
+} from './clipboard-engine.ts';
 
 test('detectContentType identifies colors, URLs, code, images, and plain text', () => {
   assert.equal(detectContentType('#0F172A'), 'color');

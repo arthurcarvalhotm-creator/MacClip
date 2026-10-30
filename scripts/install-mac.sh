@@ -97,29 +97,49 @@ if [[ -x "$LSREGISTER" ]]; then
   "$LSREGISTER" -f "$TARGET_APP" >/dev/null 2>&1 || true
 fi
 
-mkdir -p "$STANDALONE_DIR"
-rm -rf "$STANDALONE_DIR/MacClip.app"
-cp -R "$TARGET_APP" "$STANDALONE_DIR/MacClip.app"
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - --identifier "com.macclip.clipboard" "$STANDALONE_DIR/MacClip.app" >/dev/null 2>&1 || true
+TARGET_INSTALL=""
+if [[ -w "/Applications" ]]; then
+  rm -rf "/Applications/MacClip.app" 2>/dev/null || true
+  cp -R "$TARGET_APP" "/Applications/MacClip.app" 2>/dev/null || true
+  TARGET_INSTALL="/Applications/MacClip.app"
+elif [[ -w "/Applications/MacClip.app" ]]; then
+  cp -R "$TARGET_APP/" "/Applications/MacClip.app/" 2>/dev/null || true
+  TARGET_INSTALL="/Applications/MacClip.app"
+elif [[ -d "$HOME/Applications" && -w "$HOME/Applications" ]] || mkdir -p "$HOME/Applications" 2>/dev/null; then
+  rm -rf "$HOME/Applications/MacClip.app" 2>/dev/null || true
+  cp -R "$TARGET_APP" "$HOME/Applications/MacClip.app" 2>/dev/null || true
+  TARGET_INSTALL="$HOME/Applications/MacClip.app"
 fi
 
-if [[ -d "/Applications/MacClip.app" ]]; then
-  if [[ -w "/Applications" ]]; then
-    rm -rf "/Applications/MacClip.app" 2>/dev/null || true
-    cp -R "$TARGET_APP" "/Applications/MacClip.app" 2>/dev/null || true
-  elif [[ -w "/Applications/MacClip.app" ]]; then
-    cp -R "$TARGET_APP/" "/Applications/MacClip.app/" 2>/dev/null || true
-  fi
+if [[ -n "$TARGET_INSTALL" && -d "$TARGET_INSTALL" ]]; then
   if command -v codesign >/dev/null 2>&1; then
-    codesign --force --deep --sign - --identifier "com.macclip.clipboard" "/Applications/MacClip.app" >/dev/null 2>&1 || true
+    codesign --force --deep --sign - --identifier "com.macclip.clipboard" "$TARGET_INSTALL" >/dev/null 2>&1 || true
   fi
-  echo "✅ Atualizado também em /Applications/MacClip.app"
+  if [[ -x "$LSREGISTER" ]]; then
+    "$LSREGISTER" -f "$TARGET_INSTALL" >/dev/null 2>&1 || true
+  fi
+  echo "✅ Instalado em $TARGET_INSTALL"
 fi
 
-echo "✅ Aplicativo standalone pronto em:"
-echo "  $TARGET_APP"
-echo "  $STANDALONE_DIR/MacClip.app"
+# Mantem pasta standalone externa sincronizada caso esteja presente no ambiente de desenvolvimento
+if [[ -d "$STANDALONE_DIR" || -d "$(dirname "$STANDALONE_DIR")" ]]; then
+  mkdir -p "$STANDALONE_DIR" 2>/dev/null || true
+  rm -rf "$STANDALONE_DIR/MacClip.app" 2>/dev/null || true
+  cp -R "$TARGET_APP" "$STANDALONE_DIR/MacClip.app" 2>/dev/null || true
+  if command -v codesign >/dev/null 2>&1; then
+    codesign --force --deep --sign - --identifier "com.macclip.clipboard" "$STANDALONE_DIR/MacClip.app" >/dev/null 2>&1 || true
+  fi
+fi
+
+echo "✅ Compilação concluída com sucesso!"
+echo "  Build: $TARGET_APP"
+if [[ -n "$TARGET_INSTALL" ]]; then
+  echo "  Instalação: $TARGET_INSTALL"
+fi
 echo ""
 echo "Para abrir o MacClip:"
-echo "  open \"$TARGET_APP\""
+if [[ -n "$TARGET_INSTALL" ]]; then
+  echo "  open \"$TARGET_INSTALL\""
+else
+  echo "  open \"$TARGET_APP\""
+fi
