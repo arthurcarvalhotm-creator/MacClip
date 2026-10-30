@@ -25,12 +25,8 @@ STANDALONE_DIR="$(cd "$PROJECT_ROOT/.." && pwd)/MacClip-darwin-x64"
 # Mantem apenas UM pacote .app canonico para evitar conflito de CDHash/caminho no TCC (Acessibilidade) do macOS
 rm -rf "$PROJECT_ROOT/build"
 
-if [[ -d "$STANDALONE_DIR" ]]; then
-  TARGET_APP="$STANDALONE_DIR/MacClip.app"
-else
-  mkdir -p "$PROJECT_ROOT/build"
-  TARGET_APP="$PROJECT_ROOT/build/MacClip.app"
-fi
+mkdir -p "$PROJECT_ROOT/build"
+TARGET_APP="$PROJECT_ROOT/build/MacClip.app"
 
 BUILD_DIR="$TARGET_APP/Contents"
 rm -rf "$TARGET_APP"
@@ -101,7 +97,25 @@ if [[ -x "$LSREGISTER" ]]; then
   "$LSREGISTER" -f "$TARGET_APP" >/dev/null 2>&1 || true
 fi
 
-echo "✅ Aplicativo standalone pronto em: $TARGET_APP"
+mkdir -p "$STANDALONE_DIR"
+rm -rf "$STANDALONE_DIR/MacClip.app"
+cp -R "$TARGET_APP" "$STANDALONE_DIR/MacClip.app"
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep --sign - --identifier "com.macclip.clipboard" "$STANDALONE_DIR/MacClip.app" >/dev/null 2>&1 || true
+fi
+
+if [[ -w "/Applications/MacClip.app" ]] && [[ -w "/Applications" ]]; then
+  rm -rf "/Applications/MacClip.app" 2>/dev/null || true
+  cp -R "$TARGET_APP" "/Applications/MacClip.app" 2>/dev/null || true
+  if command -v codesign >/dev/null 2>&1; then
+    codesign --force --deep --sign - --identifier "com.macclip.clipboard" "/Applications/MacClip.app" >/dev/null 2>&1 || true
+  fi
+  echo "✅ Atualizado também em /Applications/MacClip.app"
+fi
+
+echo "✅ Aplicativo standalone pronto em:"
+echo "  $TARGET_APP"
+echo "  $STANDALONE_DIR/MacClip.app"
 echo ""
 echo "Para abrir o MacClip:"
 echo "  open \"$TARGET_APP\""

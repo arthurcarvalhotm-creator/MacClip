@@ -17,6 +17,9 @@ O **MacClip** é um gerenciador avançado e leve de histórico da área de trans
 - **Acesso Rápido via Barra de Tarefas (Menu Bar) ou Atalho Global (`Option + V`)**:
   - Fica residente na **barra de menus superior do macOS** (ícone de clipe `📎 MacClip`) e abre diretamente em **Pop-up Reduzido**.
   - Atalho global nativo via Carbon (`Option + V` ou `Cmd + Shift + V`) que abre/fecha o pop-up instantaneamente sobre qualquer tela sem digitar caracteres indesejados no editor.
+- **Início Oculto em Segundo Plano (Boot / Login Items)**:
+  - Opção configurável diretamente no topo do pop-up (**Minimizado / Na Tela**) ou com botão direito no ícone da barra de menus (**Iniciar Minimizado em Segundo Plano**).
+  - Ao iniciar junto com o sistema, ele permanece silencioso na barra de tarefas e só exibe o pop-up quando acionado via atalho `Option + V` ou clique.
 - **Modo Pop-up Reduzido por Padrão (Web & Standalone)**:
   - Tanto o aplicativo standalone (`.app`) quanto a interface Next.js iniciam diretamente no **Modo Pop-up Reduzido**, com opção de alternar com 1 clique para o **Workspace Completo** com Inspetor de Imagens, OCR e Transformações de Texto.
 

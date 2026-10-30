@@ -124,6 +124,17 @@ final class PasteboardManager: ObservableObject {
     @Published var activeFilter: PopupFilter = .all
     @Published var autoPasteAtCursor: Bool = true
     @Published var keepPopupOpenAfterPaste: Bool = true
+    @Published var startMinimized: Bool = {
+        if UserDefaults.standard.object(forKey: "macclip_start_minimized") == nil {
+            return true // Por padrão, inicia minimizado em segundo plano na barra de tarefas
+        }
+        return UserDefaults.standard.bool(forKey: "macclip_start_minimized")
+    }() {
+        didSet {
+            UserDefaults.standard.set(startMinimized, forKey: "macclip_start_minimized")
+            showBanner(startMinimized ? "✓ Iniciará minimizado em segundo plano" : "Iniciará com pop-up aberto na tela")
+        }
+    }
     @Published var alwaysOnTop: Bool = true {
         didSet {
             AppDelegate.shared?.updatePanelLevel(alwaysOnTop: alwaysOnTop)
@@ -743,8 +754,27 @@ struct CompactPopupView: View {
             .padding(.vertical, 3)
             .background(Color.white.opacity(0.08))
             .clipShape(Capsule())
+            .layoutPriority(0)
 
             Spacer()
+
+            Button {
+                manager.startMinimized.toggle()
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: manager.startMinimized ? "eye.slash.fill" : "macwindow")
+                        .font(.system(size: 9.5))
+                    Text(manager.startMinimized ? "Minimizado" : "Na Tela")
+                        .font(.system(size: 10, weight: .medium))
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(manager.startMinimized ? Color.purple.opacity(0.28) : Color.white.opacity(0.08))
+                .foregroundStyle(manager.startMinimized ? Color(red: 0.82, green: 0.68, blue: 1.0) : Color(white: 0.75))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .help("Minimizado: inicia oculto em segundo plano na barra de tarefas ao ligar o Mac (acionado via ⌥V).")
 
             Button {
                 manager.keepPopupOpenAfterPaste.toggle()
@@ -1201,8 +1231,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupFloatingPanel()
         setupGlobalHotKeys()
 
-        // Open compact popup immediately upon launch so the user sees it right away
-        showPopupPanel(nearStatusItem: true)
+        // Abre o pop-up na inicialização apenas se não estiver configurado para iniciar minimizado
+        if !PasteboardManager.shared.startMinimized {
+            showPopupPanel(nearStatusItem: true)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -1237,6 +1269,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let menu = NSMenu()
             menu.addItem(NSMenuItem(title: "Abrir/Fechar Pop-up (⌥V)", action: #selector(togglePopupFromMenu), keyEquivalent: ""))
             menu.addItem(NSMenuItem.separator())
+            let minItem = NSMenuItem(title: "Iniciar Minimizado em Segundo Plano", action: #selector(toggleStartMinimizedFromMenu), keyEquivalent: "")
+            minItem.state = PasteboardManager.shared.startMinimized ? .on : .off
+            menu.addItem(minItem)
+            let keepOpenItem = NSMenuItem(title: "Manter Pop-up Aberto Após Colar", action: #selector(toggleKeepOpenFromMenu), keyEquivalent: "")
+            keepOpenItem.state = PasteboardManager.shared.keepPopupOpenAfterPaste ? .on : .off
+            menu.addItem(keepOpenItem)
+            menu.addItem(NSMenuItem.separator())
             menu.addItem(NSMenuItem(title: "Ativar Permissão Auto-Colar...", action: #selector(openAccessibilitySettings), keyEquivalent: ""))
             menu.addItem(NSMenuItem(title: "Limpar Itens Não Fixados", action: #selector(clearUnpinnedFromMenu), keyEquivalent: ""))
             menu.addItem(NSMenuItem.separator())
@@ -1248,6 +1287,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             togglePopupPanel()
         }
+    }
+
+    @objc private func toggleStartMinimizedFromMenu() {
+        PasteboardManager.shared.startMinimized.toggle()
+    }
+
+    @objc private func toggleKeepOpenFromMenu() {
+        PasteboardManager.shared.keepPopupOpenAfterPaste.toggle()
     }
 
     @objc private func togglePopupFromMenu() {
