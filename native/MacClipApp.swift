@@ -812,7 +812,8 @@ struct CompactPopupView: View {
     }
 
     private var titleRowView: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: .center, spacing: 8) {
+            // Logo e Título
             HStack(spacing: 6) {
                 Image(systemName: "paperclip.circle.fill")
                     .font(.system(size: 16, weight: .semibold))
@@ -822,65 +823,80 @@ struct CompactPopupView: View {
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(.white)
             }
+            .fixedSize(horizontal: true, vertical: false)
 
+            // Pill: Inserir em: [Aplicativo Ativo] com proteção de largura e truncamento
             HStack(spacing: 4) {
                 if let icon = manager.targetAppIcon {
                     Image(nsImage: icon)
                         .resizable()
-                        .frame(width: 13, height: 13)
+                        .frame(width: 12, height: 12)
                 } else {
                     Image(systemName: "cursorarrow.click")
-                        .font(.system(size: 10))
+                        .font(.system(size: 9))
                         .foregroundStyle(.green)
                 }
-                Text("Inserir em: \(manager.targetAppName)")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Color(white: 0.88))
+                Text("Inserir em:")
+                    .font(.system(size: 9.5, weight: .regular))
+                    .foregroundStyle(Color(white: 0.65))
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Text(manager.targetAppName)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.white)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 120, alignment: .leading)
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(Color.white.opacity(0.08))
             .clipShape(Capsule())
-            .layoutPriority(0)
+            .help("Inserir diretamente no cursor ativo em: \(manager.targetAppName)")
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            Button {
-                manager.startMinimized.toggle()
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: manager.startMinimized ? "eye.slash.fill" : "macwindow")
-                        .font(.system(size: 9.5))
-                    Text(manager.startMinimized ? "Minimizado" : "Na Tela")
-                        .font(.system(size: 10, weight: .medium))
+            // Botões de controle empilhados (layout compacto sem quebra de texto)
+            VStack(alignment: .trailing, spacing: 3) {
+                Button {
+                    manager.startMinimized.toggle()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: manager.startMinimized ? "eye.slash.fill" : "macwindow")
+                            .font(.system(size: 8.5))
+                        Text(manager.startMinimized ? "Minimizado" : "Na Tela")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .frame(width: 90, height: 17)
+                    .background(manager.startMinimized ? Color.purple.opacity(0.28) : Color.white.opacity(0.08))
+                    .foregroundStyle(manager.startMinimized ? Color(red: 0.82, green: 0.68, blue: 1.0) : Color(white: 0.75))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(manager.startMinimized ? Color.purple.opacity(0.28) : Color.white.opacity(0.08))
-                .foregroundStyle(manager.startMinimized ? Color(red: 0.82, green: 0.68, blue: 1.0) : Color(white: 0.75))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-            }
-            .buttonStyle(.plain)
-            .help("Minimizado: inicia oculto em segundo plano na barra de tarefas ao ligar o Mac (acionado via ⌥V).")
+                .buttonStyle(.plain)
+                .help("Minimizado: inicia oculto em segundo plano na barra de tarefas ao ligar o Mac (acionado via ⌥V).")
 
-            Button {
-                manager.keepPopupOpenAfterPaste.toggle()
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: manager.keepPopupOpenAfterPaste ? "pin.fill" : "pip.exit")
-                        .font(.system(size: 10))
-                    Text(manager.keepPopupOpenAfterPaste ? "Fixo" : "Auto-Fechar")
-                        .font(.system(size: 10, weight: .medium))
+                Button {
+                    manager.keepPopupOpenAfterPaste.toggle()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: manager.keepPopupOpenAfterPaste ? "pin.fill" : "pip.exit")
+                            .font(.system(size: 8.5))
+                        Text(manager.keepPopupOpenAfterPaste ? "Fixo" : "Auto-Fechar")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .frame(width: 90, height: 17)
+                    .background(manager.keepPopupOpenAfterPaste ? Color.blue.opacity(0.28) : Color.white.opacity(0.08))
+                    .foregroundStyle(manager.keepPopupOpenAfterPaste ? Color(red: 0.5, green: 0.85, blue: 1.0) : Color(white: 0.75))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(manager.keepPopupOpenAfterPaste ? Color.blue.opacity(0.28) : Color.white.opacity(0.08))
-                .foregroundStyle(manager.keepPopupOpenAfterPaste ? Color(red: 0.5, green: 0.85, blue: 1.0) : Color(white: 0.75))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .buttonStyle(.plain)
+                .help("Fixo: mantém o pop-up fixo na tela. Auto-Fechar: fecha automaticamente ao colar ou clicar fora.")
             }
-            .buttonStyle(.plain)
-            .help("Fixo: mantém o pop-up fixo na tela. Auto-Fechar: fecha automaticamente ao colar ou clicar fora.")
+            .fixedSize(horizontal: true, vertical: false)
         }
     }
 
