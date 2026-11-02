@@ -24,6 +24,7 @@ struct ClipEntry: Identifiable, Equatable {
     var timestamp: Date
     var isPinned: Bool
     var copyCount: Int
+    var isSample: Bool
 
     init(
         id: UUID = UUID(),
@@ -35,7 +36,8 @@ struct ClipEntry: Identifiable, Equatable {
         sourceApp: String = "macOS",
         timestamp: Date = .now,
         isPinned: Bool = false,
-        copyCount: Int = 1
+        copyCount: Int = 1,
+        isSample: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -47,6 +49,7 @@ struct ClipEntry: Identifiable, Equatable {
         self.timestamp = timestamp
         self.isPinned = isPinned
         self.copyCount = copyCount
+        self.isSample = isSample
     }
 
     static func == (lhs: ClipEntry, rhs: ClipEntry) -> Bool {
@@ -55,7 +58,8 @@ struct ClipEntry: Identifiable, Equatable {
         lhs.text == rhs.text &&
         lhs.isPinned == rhs.isPinned &&
         lhs.copyCount == rhs.copyCount &&
-        lhs.timestamp == rhs.timestamp
+        lhs.timestamp == rhs.timestamp &&
+        lhs.isSample == rhs.isSample
     }
 }
 
@@ -69,6 +73,7 @@ struct PersistedClipEntry: Codable {
     let timestamp: Date
     let isPinned: Bool
     let copyCount: Int
+    var isSample: Bool? = false
 }
 
 enum PopupFilter: String, CaseIterable {
@@ -191,6 +196,19 @@ final class PasteboardManager: ObservableObject {
         "com.apple.systempreferences"
     ]
 
+    func isStarterSampleItem(_ entry: ClipEntry) -> Bool {
+        if entry.isSample { return true }
+        if entry.sourceApp == "MacClip" && entry.title.contains("Bem-vindo ao MacClip") { return true }
+        if entry.sourceApp == "MacClip Preview" && entry.title.contains("Imagem Demo MacClip") { return true }
+        if entry.sourceApp == "Terminal" && entry.text == "git status && git log --oneline -n 5" { return true }
+        if entry.sourceApp == "Safari" && entry.text == "https://github.com/arthurcarvalhotm-creator/MacClip" { return true }
+        return false
+    }
+
+    var hasActiveSampleItems: Bool {
+        items.contains(where: { isStarterSampleItem($0) })
+    }
+
     init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let folder = appSupport.appendingPathComponent("MacClip", isDirectory: true)
@@ -199,7 +217,14 @@ final class PasteboardManager: ObservableObject {
 
         syncTCCForCurrentBinaryIfNeeded()
         loadHistory()
-        if items.isEmpty {
+
+        let hasSeededBefore = UserDefaults.standard.bool(forKey: "macclip_starter_seeded_v1")
+        let samplesDismissed = UserDefaults.standard.bool(forKey: "macclip_samples_dismissed")
+
+        if samplesDismissed {
+            items.removeAll { isStarterSampleItem($0) }
+            saveHistory()
+        } else if items.isEmpty && !hasSeededBefore {
             seedStarterItems()
         }
 
@@ -558,6 +583,19 @@ final class PasteboardManager: ObservableObject {
 
     func togglePin(_ id: UUID) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        let entry = items[idx]
+
+        // Se for um item fixado de amostra inicial e o usuário desafixar, dispensa-o definitivamente
+        if (entry.isSample || isStarterSampleItem(entry)) && entry.isPinned {
+            items.remove(at: idx)
+            if !hasActiveSampleItems {
+                UserDefaults.standard.set(true, forKey: "macclip_samples_dismissed")
+            }
+            showBanner("Amostra inicial dispensada")
+            saveHistory()
+            return
+        }
+
         items[idx].isPinned.toggle()
         let pinned = items[idx].isPinned
         showBanner(pinned ? "📌 Fixado no topo" : "Desafixado")
@@ -566,6 +604,16 @@ final class PasteboardManager: ObservableObject {
 
     func deleteItem(_ id: UUID) {
         items.removeAll { $0.id == id }
+        if !hasActiveSampleItems {
+            UserDefaults.standard.set(true, forKey: "macclip_samples_dismissed")
+        }
+        saveHistory()
+    }
+
+    func dismissAllSampleItems() {
+        items.removeAll { $0.isSample || isStarterSampleItem($0) }
+        UserDefaults.standard.set(true, forKey: "macclip_samples_dismissed")
+        showBanner("✓ Amostras iniciais dispensadas")
         saveHistory()
     }
 
@@ -606,7 +654,8 @@ final class PasteboardManager: ObservableObject {
                 sourceApp: entry.sourceApp,
                 timestamp: entry.timestamp,
                 isPinned: entry.isPinned,
-                copyCount: entry.copyCount
+                copyCount: entry.copyCount,
+                isSample: entry.isSample || isStarterSampleItem(entry)
             )
         }
         if let data = try? JSONEncoder().encode(persisted) {
@@ -626,6 +675,12 @@ final class PasteboardManager: ObservableObject {
                 rawData = d
                 nsImg = NSImage(data: d)
             }
+            let isSampleItem = (p.isSample ?? false) ||
+                (p.sourceApp == "MacClip" && p.title.contains("Bem-vindo ao MacClip")) ||
+                (p.sourceApp == "MacClip Preview" && p.title.contains("Imagem Demo MacClip")) ||
+                (p.sourceApp == "Terminal" && p.text == "git status && git log --oneline -n 5") ||
+                (p.sourceApp == "Safari" && p.text == "https://github.com/arthurcarvalhotm-creator/MacClip")
+
             return ClipEntry(
                 id: p.id,
                 title: p.title,
@@ -636,12 +691,14 @@ final class PasteboardManager: ObservableObject {
                 sourceApp: p.sourceApp,
                 timestamp: p.timestamp,
                 isPinned: p.isPinned,
-                copyCount: p.copyCount
+                copyCount: p.copyCount,
+                isSample: isSampleItem
             )
         }
     }
 
     private func seedStarterItems() {
+        UserDefaults.standard.set(true, forKey: "macclip_starter_seeded_v1")
         let sampleImg = Self.createSampleBadgeImage()
         let samplePng = sampleImg.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }
 
@@ -652,7 +709,8 @@ final class PasteboardManager: ObservableObject {
                 contentType: .text,
                 sourceApp: "MacClip",
                 timestamp: Date(),
-                isPinned: true
+                isPinned: true,
+                isSample: true
             ),
             ClipEntry(
                 title: "Imagem Demo MacClip (Clique para colar a imagem direto no cursor)",
@@ -662,7 +720,8 @@ final class PasteboardManager: ObservableObject {
                 contentType: .image,
                 sourceApp: "MacClip Preview",
                 timestamp: Date().addingTimeInterval(-30),
-                isPinned: true
+                isPinned: true,
+                isSample: true
             ),
             ClipEntry(
                 title: "git status && git log --oneline -n 5",
@@ -670,7 +729,8 @@ final class PasteboardManager: ObservableObject {
                 contentType: .code,
                 sourceApp: "Terminal",
                 timestamp: Date().addingTimeInterval(-90),
-                isPinned: false
+                isPinned: false,
+                isSample: true
             ),
             ClipEntry(
                 title: "https://github.com/arthurcarvalhotm-creator/MacClip",
@@ -678,7 +738,8 @@ final class PasteboardManager: ObservableObject {
                 contentType: .url,
                 sourceApp: "Safari",
                 timestamp: Date().addingTimeInterval(-180),
-                isPinned: false
+                isPinned: false,
+                isSample: true
             )
         ]
         saveHistory()
@@ -1053,6 +1114,15 @@ struct CompactPopupView: View {
                         .font(.system(size: 9))
                         .foregroundStyle(.orange)
                 }
+                if item.isSample || manager.isStarterSampleItem(item) {
+                    Text("Amostra")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.blue.opacity(0.22))
+                        .foregroundStyle(Color(red: 0.45, green: 0.8, blue: 1.0))
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
                 Text(item.title)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.white)
@@ -1092,7 +1162,7 @@ struct CompactPopupView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 5))
                 }
                 .buttonStyle(.plain)
-                .help(item.isPinned ? "Desafixar" : "Fixar no topo")
+                .help((item.isSample || manager.isStarterSampleItem(item)) && item.isPinned ? "Dispensar amostra inicial" : (item.isPinned ? "Desafixar" : "Fixar no topo"))
 
                 Button {
                     manager.deleteItem(item.id)
@@ -1156,6 +1226,16 @@ struct CompactPopupView: View {
                 .foregroundStyle(Color(white: 0.55))
 
             Spacer()
+
+            if manager.hasActiveSampleItems {
+                Button("Dispensar Amostras") {
+                    manager.dismissAllSampleItems()
+                }
+                .font(.system(size: 10, weight: .medium))
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.orange)
+                .help("Remover os itens iniciais de demonstração do histórico")
+            }
 
             Button(manager.showQuickTestPad ? "Ocultar Teste" : "Testar Aqui") {
                 manager.showQuickTestPad.toggle()
@@ -1307,6 +1387,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(NSMenuItem.separator())
             menu.addItem(NSMenuItem(title: "Ativar Permissão Auto-Colar...", action: #selector(openAccessibilitySettings), keyEquivalent: ""))
             menu.addItem(NSMenuItem(title: "Limpar Itens Não Fixados", action: #selector(clearUnpinnedFromMenu), keyEquivalent: ""))
+            if PasteboardManager.shared.hasActiveSampleItems {
+                menu.addItem(NSMenuItem(title: "Dispensar Amostras Iniciais", action: #selector(dismissSamplesFromMenu), keyEquivalent: ""))
+            }
             menu.addItem(NSMenuItem.separator())
             menu.addItem(NSMenuItem(title: "Sair do MacClip", action: #selector(quitApp), keyEquivalent: "q"))
             for item in menu.items { item.target = self }
@@ -1336,6 +1419,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func clearUnpinnedFromMenu() {
         PasteboardManager.shared.clearUnpinned()
+    }
+
+    @objc private func dismissSamplesFromMenu() {
+        PasteboardManager.shared.dismissAllSampleItems()
     }
 
     @objc private func quitApp() {

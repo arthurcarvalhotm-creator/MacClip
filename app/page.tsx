@@ -110,9 +110,11 @@ export default function MacClipPage() {
         const saved = window.localStorage.getItem(STORAGE_KEY_ITEMS);
         if (saved) {
           const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed) && parsed.length > 0) {
+          if (Array.isArray(parsed)) {
             setItems(parsed);
-            setSelectedId(parsed[0].id);
+            if (parsed.length > 0) {
+              setSelectedId(parsed[0].id);
+            }
           }
         }
         const savedIgnored = window.localStorage.getItem(STORAGE_KEY_IGNORED);
@@ -340,8 +342,17 @@ export default function MacClipPage() {
 
   const handleTogglePin = useCallback(
     (id: string) => {
-      setItems((prev) =>
-        prev.map((entry) => {
+      setItems((prev) => {
+        const target = prev.find((entry) => entry.id === id);
+        const isSeedSample = target && (target.id.startsWith('clip_seed_') || target.sourceApp === 'MacClip' || target.sourceApp === 'MacClip Preview');
+        if (target && isSeedSample && target.pinned) {
+          showToast('Amostra inicial dispensada');
+          try {
+            window.localStorage.setItem('macclip_samples_dismissed', 'true');
+          } catch {}
+          return prev.filter((entry) => entry.id !== id);
+        }
+        return prev.map((entry) => {
           if (entry.id !== id) return entry;
           const nextPinned = !entry.pinned;
           showToast(
@@ -350,8 +361,8 @@ export default function MacClipPage() {
               : 'Item desafixado do topo'
           );
           return {...entry, pinned: nextPinned};
-        })
-      );
+        });
+      });
     },
     [showToast]
   );
