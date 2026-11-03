@@ -63,8 +63,8 @@ export default function MacClipPage() {
   const [isSpotlightOpen, setIsSpotlightOpen] = useState(false);
   const [autoPasteAtCursor, setAutoPasteAtCursor] = useState(true);
   const [isCursorPadOpen, setIsCursorPadOpen] = useState(true);
-  // Default to compact pop-up view as requested ("abra em pop-up reduzido ou via barra de tarefas")
-  const [viewMode, setViewMode] = useState<'compact' | 'workspace'>('compact');
+  // Default to workspace studio view as requested in screenshots
+  const [viewMode, setViewMode] = useState<'compact' | 'workspace'>('workspace');
 
   // Active Document / Cursor Target Pad state
   const [testDocumentText, setTestDocumentText] = useState(DEFAULT_EDITOR_TEXT);

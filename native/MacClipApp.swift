@@ -3,6 +3,7 @@ import AppKit
 import Carbon
 import ApplicationServices
 import ServiceManagement
+import Vision
 
 // MARK: - Data Models
 
@@ -12,6 +13,36 @@ enum ClipContentType: String, Codable {
     case url
     case color
     case image
+}
+
+enum TextTransformType: String, CaseIterable, Identifiable {
+    case jsonPretty = "JSON"
+    case slugify = "Slug"
+    case uppercase = "MAIÚSC"
+    case lowercase = "minúsc"
+    case trimNormalize = "Trim"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .jsonPretty: return "Formatar JSON"
+        case .slugify: return "Slugify (slug-url)"
+        case .uppercase: return "MAIÚSCULAS"
+        case .lowercase: return "minúsculas"
+        case .trimNormalize: return "Limpar Espaços"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .jsonPretty: return "curlybraces"
+        case .slugify: return "link"
+        case .uppercase: return "textformat.size.larger"
+        case .lowercase: return "textformat.size.smaller"
+        case .trimNormalize: return "arrow.left.and.right.text.vertical"
+        }
+    }
 }
 
 struct ClipEntry: Identifiable, Equatable {
@@ -26,6 +57,8 @@ struct ClipEntry: Identifiable, Equatable {
     var isPinned: Bool
     var copyCount: Int
     var isSample: Bool
+    var ocrText: String?
+    var dominantColors: [String]?
 
     init(
         id: UUID = UUID(),
@@ -38,7 +71,9 @@ struct ClipEntry: Identifiable, Equatable {
         timestamp: Date = .now,
         isPinned: Bool = false,
         copyCount: Int = 1,
-        isSample: Bool = false
+        isSample: Bool = false,
+        ocrText: String? = nil,
+        dominantColors: [String]? = nil
     ) {
         self.id = id
         self.title = title
@@ -51,6 +86,8 @@ struct ClipEntry: Identifiable, Equatable {
         self.isPinned = isPinned
         self.copyCount = copyCount
         self.isSample = isSample
+        self.ocrText = ocrText
+        self.dominantColors = dominantColors
     }
 
     static func == (lhs: ClipEntry, rhs: ClipEntry) -> Bool {
@@ -60,7 +97,9 @@ struct ClipEntry: Identifiable, Equatable {
         lhs.isPinned == rhs.isPinned &&
         lhs.copyCount == rhs.copyCount &&
         lhs.timestamp == rhs.timestamp &&
-        lhs.isSample == rhs.isSample
+        lhs.isSample == rhs.isSample &&
+        lhs.ocrText == rhs.ocrText &&
+        lhs.dominantColors == rhs.dominantColors
     }
 }
 
@@ -75,6 +114,8 @@ struct PersistedClipEntry: Codable {
     let isPinned: Bool
     let copyCount: Int
     var isSample: Bool? = false
+    var ocrText: String? = nil
+    var dominantColors: [String]? = nil
 }
 
 enum PopupFilter: String, CaseIterable {
@@ -192,20 +233,250 @@ final class PasteboardManager: ObservableObject {
     @Published var showQuickTestPad: Bool = false
     @Published var testPadText: String = "Clique aqui ou em qualquer app do Mac (Notas, VS Code, Safari, WhatsApp) e depois clique em um item acima para inserir diretamente no cursor!"
 
+    @Published var blockedApps: [String] = {
+        let key = "macclip_blocked_bundles"
+        if let saved = UserDefaults.standard.stringArray(forKey: key) {
+            return saved
+        }
+        return [
+            "com.1password.1password",
+            "com.agilebits.onepassword7",
+            "com.apple.keychainaccess",
+            "com.bitwarden.desktop",
+            "org.keepassxc.keepassxc",
+            "com.lastpass.LastPass"
+        ]
+    }() {
+        didSet {
+            UserDefaults.standard.set(blockedApps, forKey: "macclip_blocked_bundles")
+        }
+    }
+    @Published var showBlockedAppsSheet: Bool = false
+    @Published var expandedItemId: UUID? = nil
+
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
     private var lastActiveApp: NSRunningApplication? = nil
     private var clipboardTimer: Timer?
     private var ignoreInternalCopy: Bool = false
     private let storageURL: URL
 
-    private let ignoredBundleIdentifiers: Set<String> = [
-        "com.1password.1password",
-        "com.agilebits.onepassword7",
-        "com.apple.keychainaccess",
-        "com.bitwarden.desktop",
-        "org.keepassxc.keepassxc",
-        "com.apple.systempreferences"
-    ]
+    // MARK: - Blocked Apps Management
+
+    func isAppBlocked(bundleId: String) -> Bool {
+        return blockedApps.contains(bundleId)
+    }
+
+    func blockApp(bundleId: String) {
+        guard !blockedApps.contains(bundleId) else { return }
+        blockedApps.append(bundleId)
+        let name = appName(for: bundleId)
+        showBanner("🛡️ \(name) bloqueado")
+    }
+
+    func unblockApp(bundleId: String) {
+        blockedApps.removeAll { $0 == bundleId }
+        let name = appName(for: bundleId)
+        showBanner("✓ \(name) desbloqueado")
+    }
+
+    func toggleBlockCurrentApp() {
+        guard let front = lastActiveApp ?? NSWorkspace.shared.frontmostApplication,
+              let bundleId = front.bundleIdentifier,
+              isValidTargetApp(front) else { return }
+        if isAppBlocked(bundleId: bundleId) {
+            unblockApp(bundleId: bundleId)
+        } else {
+            blockApp(bundleId: bundleId)
+        }
+    }
+
+    func appName(for bundleId: String) -> String {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId),
+           let bundle = Bundle(url: url) {
+            if let name = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String, !name.isEmpty {
+                return name
+            }
+            if let name = bundle.object(forInfoDictionaryKey: "CFBundleName") as? String, !name.isEmpty {
+                return name
+            }
+        }
+        let parts = bundleId.split(separator: ".")
+        if let last = parts.last {
+            return String(last).capitalized
+        }
+        return bundleId
+    }
+
+    func appIcon(for bundleId: String) -> NSImage? {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+            return NSWorkspace.shared.icon(forFile: url.path)
+        }
+        return nil
+    }
+
+    // MARK: - Apple Vision OCR & Color Palette Extraction
+
+    static func performVisionOCR(on image: NSImage) async -> String? {
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let cgImage = rep.cgImage else {
+            return nil
+        }
+
+        return await withCheckedContinuation { continuation in
+            let request = VNRecognizeTextRequest { request, error in
+                guard error == nil, let observations = request.results as? [VNRecognizedTextObservation] else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let recognizedStrings = observations.compactMap { $0.topCandidates(1).first?.string }
+                let text = recognizedStrings.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                continuation.resume(returning: text.isEmpty ? nil : text)
+            }
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+            if #available(macOS 13.0, *) {
+                request.recognitionLanguages = ["pt-BR", "en-US", "es-ES"]
+            }
+
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try handler.perform([request])
+                } catch {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    static func extractDominantColors(from image: NSImage, maxColors: Int = 4) -> [String] {
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let cgImage = rep.cgImage else {
+            return []
+        }
+
+        let sampleWidth = 32
+        let sampleHeight = 32
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        var rawData = [UInt8](repeating: 0, count: sampleWidth * sampleHeight * 4)
+
+        guard let context = CGContext(
+            data: &rawData,
+            width: sampleWidth,
+            height: sampleHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleWidth * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return []
+        }
+
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleWidth, height: sampleHeight))
+
+        var buckets: [String: (count: Int, r: Int, g: Int, b: Int)] = [:]
+
+        for y in 0..<sampleHeight {
+            for x in 0..<sampleWidth {
+                let offset = (y * sampleWidth + x) * 4
+                let alpha = Int(rawData[offset + 3])
+                guard alpha > 60 else { continue } // Ignora pixels transparentes
+
+                let r = Int(rawData[offset])
+                let g = Int(rawData[offset + 1])
+                let b = Int(rawData[offset + 2])
+
+                // Quantiza para agrupar tons similares
+                let qr = (r / 28) * 28
+                let qg = (g / 28) * 28
+                let qb = (b / 28) * 28
+                let key = String(format: "#%02X%02X%02X", qr, qg, qb)
+
+                if let existing = buckets[key] {
+                    buckets[key] = (existing.count + 1, existing.r + r, existing.g + g, existing.b + b)
+                } else {
+                    buckets[key] = (1, r, g, b)
+                }
+            }
+        }
+
+        let sorted = buckets.values.sorted { $0.count > $1.count }
+        var result: [String] = []
+
+        for bucket in sorted {
+            let avgR = bucket.r / bucket.count
+            let avgG = bucket.g / bucket.count
+            let avgB = bucket.b / bucket.count
+            let hex = String(format: "#%02X%02X%02X", avgR, avgG, avgB)
+
+            let isDistinct = !result.contains { existing in
+                guard let c1 = NSColor(hexString: existing),
+                      let c2 = NSColor(hexString: hex) else { return false }
+                let dr = (c1.redComponent - c2.redComponent) * 255
+                let dg = (c1.greenComponent - c2.greenComponent) * 255
+                let db = (c1.blueComponent - c2.blueComponent) * 255
+                return sqrt(dr * dr + dg * dg + db * db) < 32
+            }
+
+            if isDistinct {
+                result.append(hex)
+                if result.count >= maxColors { break }
+            }
+        }
+
+        return result
+    }
+
+    // MARK: - Text Transformations
+
+    func applyTextTransform(_ transform: TextTransformType, to entry: ClipEntry) {
+        guard let originalText = entry.text, !originalText.isEmpty else { return }
+
+        let transformedText: String
+        switch transform {
+        case .jsonPretty:
+            guard let data = originalText.data(using: .utf8),
+                  let jsonObject = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let formattedData = try? JSONSerialization.data(withJSONObject: jsonObject, options: [.prettyPrinted, .sortedKeys]),
+                  let prettyString = String(data: formattedData, encoding: .utf8) else {
+                showBanner("⚠️ Não é um JSON válido")
+                return
+            }
+            transformedText = prettyString
+
+        case .slugify:
+            let folded = originalText
+                .folding(options: .diacriticInsensitive, locale: .current)
+                .lowercased()
+            let clean = folded.replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
+            transformedText = clean.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+
+        case .uppercase:
+            transformedText = originalText.uppercased()
+
+        case .lowercase:
+            transformedText = originalText.lowercased()
+
+        case .trimNormalize:
+            let lines = originalText.components(separatedBy: .newlines)
+            let trimmedLines = lines.map { line in
+                line.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespaces)
+            }
+            transformedText = trimmedLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if let idx = items.firstIndex(where: { $0.id == entry.id }) {
+            items[idx].text = transformedText
+            items[idx].title = makeTitle(for: transformedText)
+            items[idx].timestamp = .now
+            copyToPasteboard(items[idx], showNotification: false)
+            showBanner("✓ \(transform.title): aplicado!")
+            saveHistory()
+        }
+    }
 
     func isStarterSampleItem(_ entry: ClipEntry) -> Bool {
         if entry.isSample { return true }
