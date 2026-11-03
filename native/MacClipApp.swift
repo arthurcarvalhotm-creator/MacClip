@@ -243,14 +243,26 @@ final class PasteboardManager: ObservableObject {
         startMonitoring()
     }
 
-    /// Checks current Accessibility trust status without wiping existing TCC permissions
+    /// Cleans up stale CDHash in macOS TCC database once when a new binary is compiled
     private func syncTCCForCurrentBinaryIfNeeded() {
-        let trusted = AXIsProcessTrusted()
-        self.isAccessibilityGranted = trusted
-        if !trusted {
-            self.bannerDismissed = false
+        let execPath = Bundle.main.executablePath ?? ""
+        let modTime = (try? FileManager.default.attributesOfItem(atPath: execPath)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let currentBuildSig = "sig_\(Int(modTime))"
+        let sigKey = "macclip_tcc_build_sig_v3"
+
+        if UserDefaults.standard.string(forKey: sigKey) != currentBuildSig {
+            UserDefaults.standard.set(currentBuildSig, forKey: sigKey)
             UserDefaults.standard.set(false, forKey: "macclip_ax_banner_dismissed_v3")
+            self.bannerDismissed = false
+            if !AXIsProcessTrusted() {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+                proc.arguments = ["reset", "Accessibility", Bundle.main.bundleIdentifier ?? "com.macclip.clipboard"]
+                try? proc.run()
+                proc.waitUntilExit()
+            }
         }
+        self.isAccessibilityGranted = AXIsProcessTrusted()
     }
 
     private let systemUIProcessBundles: Set<String> = [
@@ -544,16 +556,6 @@ final class PasteboardManager: ObservableObject {
             return
         }
 
-        let trusted = AXIsProcessTrusted()
-        self.isAccessibilityGranted = trusted
-        if !trusted {
-            self.bannerDismissed = false
-            UserDefaults.standard.set(false, forKey: "macclip_ax_banner_dismissed_v3")
-            showBanner("⚠️ Ative o MacClip em Acessibilidade para colar com 1 clique (item já copiado!)")
-            requestAccessibilityPermission(promptUser: true)
-            return
-        }
-
         var targetApp = self.lastActiveApp
         if targetApp == nil || (targetApp?.isTerminated ?? true) {
             if let front = NSWorkspace.shared.frontmostApplication, isValidTargetApp(front) {
@@ -843,7 +845,7 @@ struct CompactPopupView: View {
     private var topHeaderSection: some View {
         VStack(spacing: 8) {
             titleRowView
-            if !manager.isAccessibilityGranted {
+            if !manager.isAccessibilityGranted && !manager.bannerDismissed {
                 accessibilityBannerView
             }
             searchBarView
