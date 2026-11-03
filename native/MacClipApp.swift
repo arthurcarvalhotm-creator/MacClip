@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import Carbon
 import ApplicationServices
+import ServiceManagement
 
 // MARK: - Data Models
 
@@ -1324,12 +1325,13 @@ struct CompactPopupView: View {
             .buttonStyle(.plain)
             .foregroundStyle(Color(white: 0.7))
 
-            Button("Sair") {
-                NSApplication.shared.terminate(nil)
+            Button("Fechar") {
+                AppDelegate.shared?.hidePopupPanel()
             }
-            .font(.system(size: 10, weight: .medium))
+            .font(.system(size: 10, weight: .semibold))
             .buttonStyle(.plain)
-            .foregroundStyle(Color(red: 0.95, green: 0.45, blue: 0.45))
+            .foregroundStyle(Color(red: 0.22, green: 0.74, blue: 0.97))
+            .help("Fechar pop-up (MacClip permanece ativo em segundo plano na barra de menus para responder a ⌥V)")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
@@ -1396,6 +1398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
+        NSApp.servicesProvider = self
 
         // Terminate any older running MacClip instances so stale binaries in RAM never conflict with TCC permissions
         let myPid = ProcessInfo.processInfo.processIdentifier
@@ -1412,10 +1415,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupStatusBarItem()
         setupFloatingPanel()
         setupGlobalHotKeys()
+        setupLaunchAtLogin()
 
-        // Abre o pop-up na inicialização apenas se não estiver configurado para iniciar minimizado
-        if !PasteboardManager.shared.startMinimized {
+        // Abre o pop-up na inicialização caso não tenha sido disparado em background pelo sistema no boot
+        let isBackground = CommandLine.arguments.contains("--background")
+        if !isBackground {
             showPopupPanel(nearStatusItem: true)
+        }
+    }
+
+    @objc func toggleMacClipFromService(_ pboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        showPopupPanel(nearStatusItem: false)
+    }
+
+    private func setupLaunchAtLogin() {
+        if #available(macOS 13.0, *) {
+            do {
+                if SMAppService.mainApp.status != .enabled {
+                    try SMAppService.mainApp.register()
+                }
+            } catch {
+                // Fallback to LaunchAgent plist
+            }
+        }
+        setupLaunchAgentFile()
+    }
+
+    private func setupLaunchAgentFile() {
+        let fm = FileManager.default
+        let launchAgentsDir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents")
+        let plistURL = launchAgentsDir.appendingPathComponent("com.macclip.clipboard.plist")
+
+        let execPath = "/Applications/MacClip.app/Contents/MacOS/MacClip"
+        guard fm.fileExists(atPath: execPath) else { return }
+
+        let plistContent = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Label</key>
+            <string>com.macclip.clipboard</string>
+            <key>ProgramArguments</key>
+            <array>
+                <string>\(execPath)</string>
+                <string>--background</string>
+            </array>
+            <key>RunAtLoad</key>
+            <true/>
+            <key>ProcessType</key>
+            <string>Interactive</string>
+        </dict>
+        </plist>
+        """
+
+        try? fm.createDirectory(at: launchAgentsDir, withIntermediateDirectories: true)
+        if (try? String(contentsOf: plistURL, encoding: .utf8)) != plistContent {
+            try? plistContent.write(to: plistURL, atomically: true, encoding: .utf8)
         }
     }
 
@@ -1464,7 +1520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 menu.addItem(NSMenuItem(title: "Dispensar Amostras Iniciais", action: #selector(dismissSamplesFromMenu), keyEquivalent: ""))
             }
             menu.addItem(NSMenuItem.separator())
-            menu.addItem(NSMenuItem(title: "Sair do MacClip", action: #selector(quitApp), keyEquivalent: "q"))
+            menu.addItem(NSMenuItem(title: "Encerrar MacClip (Sair)", action: #selector(quitApp), keyEquivalent: "q"))
             for item in menu.items { item.target = self }
             statusItem.menu = menu
             statusItem.button?.performClick(nil)

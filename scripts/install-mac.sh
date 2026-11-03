@@ -66,6 +66,25 @@ cat << 'EOF' > "$BUILD_DIR/Info.plist"
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSServices</key>
+    <array>
+        <dict>
+            <key>NSMenuItem</key>
+            <dict>
+                <key>default</key>
+                <string>Abrir MacClip</string>
+            </dict>
+            <key>NSMessage</key>
+            <string>toggleMacClipFromService</string>
+            <key>NSPortName</key>
+            <string>MacClip</string>
+            <key>NSKeyEquivalent</key>
+            <dict>
+                <key>default</key>
+                <string>v</string>
+            </dict>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF
@@ -133,6 +152,37 @@ if [[ -d "$STANDALONE_DIR" || -d "$(dirname "$STANDALONE_DIR")" ]]; then
   fi
   if [[ -x "$LSREGISTER" && -d "/Applications/MacClip.app" ]]; then
     "$LSREGISTER" -u "$STANDALONE_DIR/MacClip.app" >/dev/null 2>&1 || true
+  fi
+fi
+
+# Configura inicializacao automatica com o macOS em segundo plano (LaunchAgent)
+LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
+PLIST_PATH="$LAUNCH_AGENTS_DIR/com.macclip.clipboard.plist"
+FINAL_BIN="${TARGET_INSTALL:-$TARGET_APP}/Contents/MacOS/MacClip"
+
+if [[ -f "$FINAL_BIN" ]] && mkdir -p "$LAUNCH_AGENTS_DIR" 2>/dev/null; then
+  cat << EOF_LAUNCH_PLIST > "$PLIST_PATH" 2>/dev/null || true
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macclip.clipboard</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$FINAL_BIN</string>
+        <string>--background</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
+EOF_LAUNCH_PLIST
+  if [[ -f "$PLIST_PATH" ]]; then
+    launchctl unload "$PLIST_PATH" >/dev/null 2>&1 || true
+    launchctl load -w "$PLIST_PATH" >/dev/null 2>&1 || true
   fi
 fi
 
