@@ -125,7 +125,7 @@ final class FloatingClipPanel: NSPanel {
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         self.titleVisibility = .hidden
         self.titlebarAppearsTransparent = true
-        self.isMovableByWindowBackground = true
+        self.isMovableByWindowBackground = false
         self.becomesKeyOnlyIfNeeded = true
         self.hidesOnDeactivate = false
         self.isReleasedWhenClosed = false
@@ -144,7 +144,17 @@ final class PasteboardManager: ObservableObject {
     @Published var items: [ClipEntry] = []
     @Published var searchQuery: String = ""
     @Published var activeFilter: PopupFilter = .all
-    @Published var autoPasteAtCursor: Bool = true
+    @Published var autoPasteAtCursor: Bool = {
+        if UserDefaults.standard.object(forKey: "macclip_auto_paste_cursor") == nil {
+            return true // Por padrão, ativo: 1 clique insere diretamente no cursor
+        }
+        return UserDefaults.standard.bool(forKey: "macclip_auto_paste_cursor")
+    }() {
+        didSet {
+            UserDefaults.standard.set(autoPasteAtCursor, forKey: "macclip_auto_paste_cursor")
+            showBanner(autoPasteAtCursor ? "✓ 1 Clique = Inserir Direto no Cursor" : "1 Clique = Apenas Copiar")
+        }
+    }
     @Published var keepPopupOpenAfterPaste: Bool = {
         if UserDefaults.standard.object(forKey: "macclip_keep_open_after_paste") == nil {
             return false // Por padrão, Auto-Fechar (fecha ao colar e ao clicar fora)
@@ -233,30 +243,35 @@ final class PasteboardManager: ObservableObject {
         startMonitoring()
     }
 
-    /// Cleans up stale CDHash in macOS TCC database once when a new binary is compiled
+    /// Checks current Accessibility trust status without wiping existing TCC permissions
     private func syncTCCForCurrentBinaryIfNeeded() {
-        let execPath = Bundle.main.executablePath ?? ""
-        let modTime = (try? FileManager.default.attributesOfItem(atPath: execPath)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let currentBuildSig = "sig_\(Int(modTime))"
-        let sigKey = "macclip_tcc_build_sig_v3"
-
-        if UserDefaults.standard.string(forKey: sigKey) != currentBuildSig {
-            UserDefaults.standard.set(currentBuildSig, forKey: sigKey)
-            if !AXIsProcessTrusted() {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-                proc.arguments = ["reset", "Accessibility", Bundle.main.bundleIdentifier ?? "com.macclip.clipboard"]
-                try? proc.run()
-                proc.waitUntilExit()
-            }
+        let trusted = AXIsProcessTrusted()
+        self.isAccessibilityGranted = trusted
+        if !trusted {
+            self.bannerDismissed = false
+            UserDefaults.standard.set(false, forKey: "macclip_ax_banner_dismissed_v3")
         }
-        self.isAccessibilityGranted = AXIsProcessTrusted()
+    }
+
+    private let systemUIProcessBundles: Set<String> = [
+        "com.apple.systempreferences",
+        "com.apple.Settings",
+        "com.apple.controlcenter",
+        "com.apple.systemuiserver",
+        "com.apple.notificationcenterui"
+    ]
+
+    func isValidTargetApp(_ app: NSRunningApplication) -> Bool {
+        guard !app.isTerminated else { return false }
+        let bundleId = app.bundleIdentifier ?? ""
+        if bundleId == Bundle.main.bundleIdentifier { return false }
+        if systemUIProcessBundles.contains(bundleId) { return false }
+        return true
     }
 
     private func setupActiveAppTracking() {
         if let front = NSWorkspace.shared.frontmostApplication,
-           front.bundleIdentifier != Bundle.main.bundleIdentifier,
-           front.bundleIdentifier != "com.apple.systempreferences" {
+           isValidTargetApp(front) {
             updateLastActiveApp(front)
         }
 
@@ -270,7 +285,7 @@ final class PasteboardManager: ObservableObject {
                app.bundleIdentifier != Bundle.main.bundleIdentifier {
                 Task { @MainActor in
                     self.isAccessibilityGranted = AXIsProcessTrusted()
-                    if app.bundleIdentifier != "com.apple.systempreferences" {
+                    if self.isValidTargetApp(app) {
                         self.updateLastActiveApp(app)
                     }
                 }
@@ -278,7 +293,8 @@ final class PasteboardManager: ObservableObject {
         }
     }
 
-    private func updateLastActiveApp(_ app: NSRunningApplication) {
+    func updateLastActiveApp(_ app: NSRunningApplication) {
+        guard isValidTargetApp(app) else { return }
         self.lastActiveApp = app
         self.targetAppName = app.localizedName ?? "Aplicativo Ativo"
         self.targetAppIcon = app.icon
@@ -294,8 +310,7 @@ final class PasteboardManager: ObservableObject {
                     self.isAccessibilityGranted = trusted
                 }
                 if let front = NSWorkspace.shared.frontmostApplication,
-                   front.bundleIdentifier != Bundle.main.bundleIdentifier,
-                   front.bundleIdentifier != "com.apple.systempreferences" {
+                   self.isValidTargetApp(front) {
                     self.updateLastActiveApp(front)
                 }
             }
@@ -525,21 +540,39 @@ final class PasteboardManager: ObservableObject {
         }
 
         guard autoPasteAtCursor else {
-            showBanner("Copiado! (Ative '1 Clique = Colar' para inserir direto)")
+            showBanner("Copiado! (Ative '1 Clique = Inserir' para colar direto)")
             return
         }
 
-        let targetApp = self.lastActiveApp
-
-        if !keepPopupOpenAfterPaste {
-            AppDelegate.shared?.hidePopupPanel()
-        } else {
-            AppDelegate.shared?.resignPanelKeyFocus()
+        let trusted = AXIsProcessTrusted()
+        self.isAccessibilityGranted = trusted
+        if !trusted {
+            self.bannerDismissed = false
+            UserDefaults.standard.set(false, forKey: "macclip_ax_banner_dismissed_v3")
+            showBanner("⚠️ Ative o MacClip em Acessibilidade para colar com 1 clique (item já copiado!)")
+            requestAccessibilityPermission(promptUser: true)
+            return
         }
 
-        // Reactivate the target application where the user's cursor is positioned
+        var targetApp = self.lastActiveApp
+        if targetApp == nil || (targetApp?.isTerminated ?? true) {
+            if let front = NSWorkspace.shared.frontmostApplication, isValidTargetApp(front) {
+                targetApp = front
+            }
+        }
+
+        AppDelegate.shared?.resignPanelKeyFocus()
+        if !keepPopupOpenAfterPaste {
+            AppDelegate.shared?.hidePopupPanel()
+        }
+
         if let targetApp = targetApp, targetApp.bundleIdentifier != Bundle.main.bundleIdentifier {
-            targetApp.activate()
+            if #available(macOS 14.0, *) {
+                NSApp.yieldActivation(to: targetApp)
+                targetApp.activate()
+            } else {
+                targetApp.activate(options: [.activateIgnoringOtherApps])
+            }
         } else {
             NSApp.deactivate()
         }
@@ -548,7 +581,7 @@ final class PasteboardManager: ObservableObject {
         showBanner("✓ Inserido em \(appLabel)!")
 
         // Synthesize Cmd+V after target app regains key focus
-        let delay: TimeInterval = (NSWorkspace.shared.frontmostApplication?.processIdentifier == targetApp?.processIdentifier) ? 0.04 : 0.09
+        let delay: TimeInterval = 0.08
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self else { return }
             self.synthesizeCommandV(targetPid: targetApp?.processIdentifier)
@@ -562,23 +595,34 @@ final class PasteboardManager: ObservableObject {
     }
 
     private func synthesizeCommandV(targetPid: pid_t?) {
-        // Post Cmd+V directly via CGEvent without calling AXIsProcessTrustedWithOptions(prompt: true) or System Events,
-        // so macOS never pops up repeated permission alerts when clicking items.
-        let src = CGEventSource(stateID: .hidSystemState) ?? CGEventSource(stateID: .combinedSessionState)
+        let src = CGEventSource(stateID: .combinedSessionState)
+        src?.setLocalEventsFilterDuringSuppressionState(
+            [.permitLocalMouseEvents, .permitSystemDefinedEvents],
+            state: .eventSuppressionStateSuppressionInterval
+        )
+        src?.setLocalEventsFilterDuringSuppressionState(
+            [.permitLocalMouseEvents, .permitSystemDefinedEvents],
+            state: .eventSuppressionStateRemoteMouseDrag
+        )
+
         let cmdKey: CGKeyCode = 0x37 // kVK_Command
         let vKey: CGKeyCode = 0x09   // kVK_ANSI_V
-        if let cmdDown = CGEvent(keyboardEventSource: src, virtualKey: cmdKey, keyDown: true),
-           let vDown = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: true),
-           let vUp = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: false),
-           let cmdUp = CGEvent(keyboardEventSource: src, virtualKey: cmdKey, keyDown: false) {
-            cmdDown.flags = .maskCommand
-            vDown.flags = .maskCommand
-            vUp.flags = .maskCommand
-            cmdDown.post(tap: .cghidEventTap)
-            vDown.post(tap: .cghidEventTap)
-            vUp.post(tap: .cghidEventTap)
-            cmdUp.post(tap: .cghidEventTap)
+        guard let cmdDown = CGEvent(keyboardEventSource: src, virtualKey: cmdKey, keyDown: true),
+              let vDown = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: true),
+              let vUp = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: false),
+              let cmdUp = CGEvent(keyboardEventSource: src, virtualKey: cmdKey, keyDown: false) else {
+            return
         }
+        cmdDown.flags = .maskCommand
+        vDown.flags = .maskCommand
+        vUp.flags = .maskCommand
+        cmdUp.flags = []
+
+        cmdDown.post(tap: .cghidEventTap)
+        vDown.post(tap: .cghidEventTap)
+        usleep(10_000)
+        vUp.post(tap: .cghidEventTap)
+        cmdUp.post(tap: .cghidEventTap)
     }
 
     func togglePin(_ id: UUID) {
@@ -799,7 +843,7 @@ struct CompactPopupView: View {
     private var topHeaderSection: some View {
         VStack(spacing: 8) {
             titleRowView
-            if !manager.isAccessibilityGranted && !manager.bannerDismissed {
+            if !manager.isAccessibilityGranted {
                 accessibilityBannerView
             }
             searchBarView
@@ -1064,9 +1108,18 @@ struct CompactPopupView: View {
             : (isHovered ? Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.45) : Color.clear)
 
         return HStack(spacing: 9) {
-            itemThumbnailView(item: item)
-            itemTextInfoView(item: item)
-            Spacer(minLength: 4)
+            Button {
+                manager.pasteDirectlyAtCursor(item)
+            } label: {
+                HStack(spacing: 9) {
+                    itemThumbnailView(item: item)
+                    itemTextInfoView(item: item)
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
             itemActionsView(item: item, isHovered: isHovered, isInserted: isInserted)
         }
         .padding(.horizontal, 10)
@@ -1190,13 +1243,19 @@ struct CompactPopupView: View {
                 .help("Remover item")
             }
 
-            Text(isInserted ? "Inserido ✓" : "Inserir")
-                .font(.system(size: 10.5, weight: .semibold))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(badgeBg)
-                .foregroundStyle(.white)
-                .clipShape(RoundedRectangle(cornerRadius: 5))
+            Button {
+                manager.pasteDirectlyAtCursor(item)
+            } label: {
+                Text(isInserted ? "Inserido ✓" : "Inserir")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(badgeBg)
+                    .foregroundStyle(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+            }
+            .buttonStyle(.plain)
+            .help("Inserir diretamente no cursor ativo")
         }
     }
 
@@ -1462,6 +1521,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func showPopupPanel(nearStatusItem: Bool) {
+        if let front = NSWorkspace.shared.frontmostApplication,
+           PasteboardManager.shared.isValidTargetApp(front) {
+            PasteboardManager.shared.updateLastActiveApp(front)
+        }
+        PasteboardManager.shared.isAccessibilityGranted = AXIsProcessTrusted()
+
         if !hasPositionedInitially || nearStatusItem {
             if let buttonWindow = statusItem.button?.window {
                 let buttonFrame = buttonWindow.frame
@@ -1508,12 +1573,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] event in
             guard let self = self, self.popupPanel.isVisible else { return event }
+            if event.window === self.popupPanel {
+                return event
+            }
             let mouseLoc = NSEvent.mouseLocation
             if self.popupPanel.frame.contains(mouseLoc) {
                 return event
             }
             if let btn = self.statusItem?.button, let win = btn.window {
-                if win.frame.contains(mouseLoc) {
+                if event.window === win || win.frame.contains(mouseLoc) {
                     return event
                 }
             }

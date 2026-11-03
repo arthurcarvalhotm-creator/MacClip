@@ -89,7 +89,7 @@ swiftc \
 chmod +x "$BUILD_DIR/MacOS/MacClip"
 
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - --identifier "com.macclip.clipboard" "$TARGET_APP" >/dev/null 2>&1 || true
+  codesign --force --deep --sign - --identifier "com.macclip.clipboard" -r='designated => identifier "com.macclip.clipboard"' "$TARGET_APP" >/dev/null 2>&1 || true
 fi
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
@@ -113,7 +113,7 @@ fi
 
 if [[ -n "$TARGET_INSTALL" && -d "$TARGET_INSTALL" ]]; then
   if command -v codesign >/dev/null 2>&1; then
-    codesign --force --deep --sign - --identifier "com.macclip.clipboard" "$TARGET_INSTALL" >/dev/null 2>&1 || true
+    codesign --force --deep --sign - --identifier "com.macclip.clipboard" -r='designated => identifier "com.macclip.clipboard"' "$TARGET_INSTALL" >/dev/null 2>&1 || true
   fi
   if [[ -x "$LSREGISTER" ]]; then
     "$LSREGISTER" -f "$TARGET_INSTALL" >/dev/null 2>&1 || true
@@ -127,7 +127,7 @@ if [[ -d "$STANDALONE_DIR" || -d "$(dirname "$STANDALONE_DIR")" ]]; then
   rm -rf "$STANDALONE_DIR/MacClip.app" 2>/dev/null || true
   cp -R "$TARGET_APP" "$STANDALONE_DIR/MacClip.app" 2>/dev/null || true
   if command -v codesign >/dev/null 2>&1; then
-    codesign --force --deep --sign - --identifier "com.macclip.clipboard" "$STANDALONE_DIR/MacClip.app" >/dev/null 2>&1 || true
+    codesign --force --deep --sign - --identifier "com.macclip.clipboard" -r='designated => identifier "com.macclip.clipboard"' "$STANDALONE_DIR/MacClip.app" >/dev/null 2>&1 || true
   fi
 fi
 
