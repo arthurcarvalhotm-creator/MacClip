@@ -3,7 +3,7 @@ import AppKit
 import Carbon
 import ApplicationServices
 import ServiceManagement
-import Vision
+@preconcurrency import Vision
 
 // MARK: - Data Models
 
@@ -183,7 +183,11 @@ final class FloatingClipPanel: NSPanel {
 final class PasteboardManager: ObservableObject {
     static let shared = PasteboardManager()
 
-    @Published var items: [ClipEntry] = []
+    @Published var items: [ClipEntry] = [] {
+        didSet {
+            AppDelegate.shared?.updateMenuBarCount(items.count)
+        }
+    }
     @Published var searchQuery: String = ""
     @Published var activeFilter: PopupFilter = .all
     @Published var autoPasteAtCursor: Bool = {
@@ -324,23 +328,23 @@ final class PasteboardManager: ObservableObject {
         }
 
         return await withCheckedContinuation { continuation in
-            let request = VNRecognizeTextRequest { request, error in
-                guard error == nil, let observations = request.results as? [VNRecognizedTextObservation] else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let recognizedStrings = observations.compactMap { $0.topCandidates(1).first?.string }
-                let text = recognizedStrings.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                continuation.resume(returning: text.isEmpty ? nil : text)
-            }
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            if #available(macOS 13.0, *) {
-                request.recognitionLanguages = ["pt-BR", "en-US", "es-ES"]
-            }
-
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             DispatchQueue.global(qos: .userInitiated).async {
+                let request = VNRecognizeTextRequest { req, err in
+                    guard err == nil, let observations = req.results as? [VNRecognizedTextObservation] else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let recognizedStrings = observations.compactMap { $0.topCandidates(1).first?.string }
+                    let text = recognizedStrings.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    continuation.resume(returning: text.isEmpty ? nil : text)
+                }
+                request.recognitionLevel = .accurate
+                request.usesLanguageCorrection = true
+                if #available(macOS 13.0, *) {
+                    request.recognitionLanguages = ["pt-BR", "en-US", "es-ES"]
+                }
+
+                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
                 do {
                     try handler.perform([request])
                 } catch {
@@ -709,7 +713,7 @@ final class PasteboardManager: ObservableObject {
 
         if let front = NSWorkspace.shared.frontmostApplication,
            let bundleId = front.bundleIdentifier,
-           ignoredBundleIdentifiers.contains(bundleId) {
+           isAppBlocked(bundleId: bundleId) {
             return
         }
 
@@ -926,6 +930,7 @@ final class PasteboardManager: ObservableObject {
             UserDefaults.standard.set(true, forKey: "macclip_samples_dismissed")
         }
         saveHistory()
+        AppDelegate.shared?.updateMenuBarCount(items.count)
     }
 
     func dismissAllSampleItems() {
@@ -933,12 +938,27 @@ final class PasteboardManager: ObservableObject {
         UserDefaults.standard.set(true, forKey: "macclip_samples_dismissed")
         showBanner("✓ Amostras iniciais dispensadas")
         saveHistory()
+        AppDelegate.shared?.updateMenuBarCount(items.count)
     }
 
     func clearUnpinned() {
+        let countBefore = items.count
         items.removeAll { !$0.isPinned }
-        showBanner("Itens não fixados removidos")
+        let removed = countBefore - items.count
+        if items.isEmpty {
+            showBanner("✓ Histórico limpo (0 itens)")
+        } else {
+            showBanner("✓ \(removed) itens removidos (\(items.count) fixados)")
+        }
         saveHistory()
+        AppDelegate.shared?.updateMenuBarCount(items.count)
+    }
+
+    func clearAll() {
+        items.removeAll()
+        showBanner("✓ Histórico limpo (0 itens)")
+        saveHistory()
+        AppDelegate.shared?.updateMenuBarCount(0)
     }
 
     func showBanner(_ message: String) {
@@ -961,6 +981,7 @@ final class PasteboardManager: ObservableObject {
     }
 
     private func saveHistory() {
+        AppDelegate.shared?.updateMenuBarCount(items.count)
         let persisted: [PersistedClipEntry] = items.prefix(80).map { entry in
             let b64 = entry.pngData?.base64EncodedString()
             return PersistedClipEntry(
@@ -1595,6 +1616,15 @@ struct CompactPopupView: View {
             .font(.system(size: 10, weight: .medium))
             .buttonStyle(.plain)
             .foregroundStyle(Color(white: 0.7))
+            .help("Limpar itens não fixados (clique com botão direito para opções)")
+            .contextMenu {
+                Button("Limpar Itens Não Fixados") {
+                    manager.clearUnpinned()
+                }
+                Button("Limpar Todo o Histórico") {
+                    manager.clearAll()
+                }
+            }
 
             Button("Fechar") {
                 AppDelegate.shared?.hidePopupPanel()
@@ -1767,7 +1797,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func updateMenuBarCount(_ count: Int) {
-        if let button = statusItem?.button {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let button = self.statusItem?.button else { return }
             button.title = " \(count)"
         }
     }
@@ -1787,6 +1818,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(NSMenuItem.separator())
             menu.addItem(NSMenuItem(title: "Ativar Permissão Auto-Colar...", action: #selector(openAccessibilitySettings), keyEquivalent: ""))
             menu.addItem(NSMenuItem(title: "Limpar Itens Não Fixados", action: #selector(clearUnpinnedFromMenu), keyEquivalent: ""))
+            menu.addItem(NSMenuItem(title: "Limpar Todo o Histórico", action: #selector(clearAllFromMenu), keyEquivalent: ""))
             if PasteboardManager.shared.hasActiveSampleItems {
                 menu.addItem(NSMenuItem(title: "Dispensar Amostras Iniciais", action: #selector(dismissSamplesFromMenu), keyEquivalent: ""))
             }
@@ -1819,6 +1851,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func clearUnpinnedFromMenu() {
         PasteboardManager.shared.clearUnpinned()
+    }
+
+    @objc private func clearAllFromMenu() {
+        PasteboardManager.shared.clearAll()
     }
 
     @objc private func dismissSamplesFromMenu() {
