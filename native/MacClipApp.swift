@@ -4,6 +4,7 @@ import Carbon
 import ApplicationServices
 import ServiceManagement
 @preconcurrency import Vision
+import ImageIO
 
 // MARK: - Data Models
 
@@ -259,9 +260,11 @@ final class PasteboardManager: ObservableObject {
     @Published var expandedItemId: UUID? = nil
 
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
+    private var ignoredInternalChangeCount: Int? = nil
+    private var pendingRetryChangeCount: Int? = nil
+    private var pendingRetryAttempts: Int = 0
     private var lastActiveApp: NSRunningApplication? = nil
     private var clipboardTimer: Timer?
-    private var ignoreInternalCopy: Bool = false
     private let storageURL: URL
 
     // MARK: - Blocked Apps Management
@@ -320,13 +323,24 @@ final class PasteboardManager: ObservableObject {
 
     // MARK: - Apple Vision OCR & Color Palette Extraction
 
+    static func performVisionOCR(onImageData data: Data) async -> String? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return nil
+        }
+        return await performVisionOCR(onCGImage: cgImage)
+    }
+
     static func performVisionOCR(on image: NSImage) async -> String? {
         guard let tiff = image.tiffRepresentation,
               let rep = NSBitmapImageRep(data: tiff),
               let cgImage = rep.cgImage else {
             return nil
         }
+        return await performVisionOCR(onCGImage: cgImage)
+    }
 
+    static func performVisionOCR(onCGImage cgImage: CGImage) async -> String? {
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let request = VNRecognizeTextRequest { req, err in
@@ -589,7 +603,8 @@ final class PasteboardManager: ObservableObject {
     }
 
     private func startMonitoring() {
-        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
+        clipboardTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.18, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self = self else { return }
                 self.checkPasteboard()
@@ -601,6 +616,18 @@ final class PasteboardManager: ObservableObject {
                    self.isValidTargetApp(front) {
                     self.updateLastActiveApp(front)
                 }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.clipboardTimer = timer
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.checkPasteboard()
             }
         }
     }
@@ -654,6 +681,8 @@ final class PasteboardManager: ObservableObject {
             if entry.title.localizedCaseInsensitiveContains(query) { return true }
             if let text = entry.text, text.localizedCaseInsensitiveContains(query) { return true }
             if entry.sourceApp.localizedCaseInsensitiveContains(query) { return true }
+            if let ocr = entry.ocrText, ocr.localizedCaseInsensitiveContains(query) { return true }
+            if let colors = entry.dominantColors, colors.contains(where: { $0.localizedCaseInsensitiveContains(query) }) { return true }
             return false
         }
     }
@@ -682,10 +711,14 @@ final class PasteboardManager: ObservableObject {
         return String(clean.prefix(68)) + "…"
     }
 
+    private static let imageFileExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tiff", "tif", "bmp"
+    ]
+
     private func captureCurrentPasteboardIfNeeded() {
         let pb = NSPasteboard.general
-        if let str = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !str.isEmpty {
+        if let str = extractText(from: pb),
+           !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if !items.contains(where: { $0.text == str }) {
                 let type = detectType(for: str)
                 let entry = ClipEntry(
@@ -699,57 +732,322 @@ final class PasteboardManager: ObservableObject {
                 saveHistory()
             }
         }
+        lastChangeCount = pb.changeCount
     }
 
     func checkPasteboard() {
         let pb = NSPasteboard.general
-        guard pb.changeCount != lastChangeCount else { return }
-        lastChangeCount = pb.changeCount
+        let currentCount = pb.changeCount
 
-        if ignoreInternalCopy {
-            ignoreInternalCopy = false
+        let isNewChange = currentCount != lastChangeCount
+        let isRetrying = (pendingRetryChangeCount == currentCount)
+
+        guard isNewChange || isRetrying else { return }
+
+        // Ignora SOMENTE o changeCount exato gravado por uma cópia interna do próprio MacClip
+        if let ignored = ignoredInternalChangeCount, currentCount == ignored {
+            lastChangeCount = currentCount
+            ignoredInternalChangeCount = nil
+            pendingRetryChangeCount = nil
+            pendingRetryAttempts = 0
             return
         }
+        ignoredInternalChangeCount = nil
 
         if let front = NSWorkspace.shared.frontmostApplication,
            let bundleId = front.bundleIdentifier,
            isAppBlocked(bundleId: bundleId) {
+            lastChangeCount = currentCount
+            pendingRetryChangeCount = nil
+            pendingRetryAttempts = 0
             return
         }
 
-        let sourceName = lastActiveApp?.localizedName ?? NSWorkspace.shared.frontmostApplication?.localizedName ?? "macOS"
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let sourceName: String
+        if let front = frontApp, isValidTargetApp(front) {
+            sourceName = front.localizedName ?? lastActiveApp?.localizedName ?? "macOS"
+        } else {
+            sourceName = lastActiveApp?.localizedName ?? frontApp?.localizedName ?? "macOS"
+        }
 
-        // 1. Check for copied text first if string exists and no raw image data is primary
-        if let str = pb.string(forType: .string),
-           !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           pb.data(forType: .png) == nil && pb.data(forType: .tiff) == nil {
-            upsertTextItem(str, sourceApp: sourceName)
+        if capturePasteboardContent(from: pb, sourceName: sourceName) {
+            lastChangeCount = currentCount
+            pendingRetryChangeCount = nil
+            pendingRetryAttempts = 0
             return
         }
 
-        // 2. Check for copied image (screenshot, browser copy image, preview, etc.)
+        // Alguns apps (Chrome, Figma, WhatsApp, Electron) incrementam changeCount antes de
+        // finalizar a gravação ou usam promises assíncronas; re-tenta brevemente antes de desistir.
+        if isRetrying {
+            pendingRetryAttempts += 1
+        } else {
+            pendingRetryChangeCount = currentCount
+            pendingRetryAttempts = 1
+        }
+
+        if pendingRetryAttempts >= 5 {
+            lastChangeCount = currentCount
+            pendingRetryChangeCount = nil
+            pendingRetryAttempts = 0
+        }
+    }
+
+    @discardableResult
+    private func capturePasteboardContent(from pb: NSPasteboard, sourceName: String) -> Bool {
+        // 1. Verifica URLs de arquivos locais (Finder Cmd+C ou arquivos temporários de imagem)
+        if let fileURLs = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !fileURLs.isEmpty {
+            if fileURLs.count == 1, let fileURL = fileURLs.first {
+                let ext = fileURL.pathExtension.lowercased()
+                let isTempFile = fileURL.path.contains("/var/folders/") ||
+                                 fileURL.path.contains("/tmp/") ||
+                                 fileURL.path.contains("/Caches/")
+                if Self.imageFileExtensions.contains(ext) {
+                    if let img = NSImage(contentsOf: fileURL), img.size.width > 1 && img.size.height > 1 {
+                        saveCapturedImage(img, pasteboard: pb, sourceName: sourceName, customTitle: fileURL.lastPathComponent)
+                        return true
+                    }
+                    if let imgResult = extractImage(from: pb) {
+                        saveCapturedImage(imgResult.image, precomputedPng: imgResult.pngData, pasteboard: pb, sourceName: sourceName, customTitle: fileURL.lastPathComponent)
+                        return true
+                    }
+                } else if isTempFile {
+                    if let imgResult = extractImage(from: pb) {
+                        saveCapturedImage(imgResult.image, precomputedPng: imgResult.pngData, pasteboard: pb, sourceName: sourceName, customTitle: fileURL.lastPathComponent)
+                        return true
+                    }
+                    if let img = NSImage(contentsOf: fileURL), img.size.width > 1 && img.size.height > 1 {
+                        saveCapturedImage(img, pasteboard: pb, sourceName: sourceName, customTitle: fileURL.lastPathComponent)
+                        return true
+                    }
+                }
+            }
+
+            // Para arquivos não-imagem ou múltiplos arquivos, salva o texto real (ou caminhos completos)
+            let joinedPaths = fileURLs.map { $0.path }.joined(separator: "\n")
+            if let text = extractText(from: pb), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let candidate = (text == fileURLs.first?.lastPathComponent) ? joinedPaths : text
+                upsertTextItem(candidate, sourceApp: sourceName)
+                return true
+            } else if !joinedPaths.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                upsertTextItem(joinedPaths, sourceApp: sourceName)
+                return true
+            }
+        }
+
+        // 2. Extrai texto e/ou imagem presentes no pasteboard
+        let extractedText = extractText(from: pb)
+        let hasText = extractedText != nil && !(extractedText!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        let extractedImg = extractImage(from: pb)
+
+        if let text = extractedText, hasText {
+            if let imgResult = extractedImg, isProbablyImageOnlyCopy(pb: pb, text: text) {
+                saveCapturedImage(imgResult.image, precomputedPng: imgResult.pngData, pasteboard: pb, sourceName: sourceName)
+                return true
+            }
+            upsertTextItem(text, sourceApp: sourceName)
+            return true
+        }
+
+        if let imgResult = extractedImg {
+            saveCapturedImage(imgResult.image, precomputedPng: imgResult.pngData, pasteboard: pb, sourceName: sourceName)
+            return true
+        }
+
+        return false
+    }
+
+    private func extractText(from pb: NSPasteboard) -> String? {
+        let stringTypes: [NSPasteboard.PasteboardType] = [
+            .string,
+            NSPasteboard.PasteboardType("public.utf8-plain-text"),
+            NSPasteboard.PasteboardType("public.utf16-external-plain-text"),
+            .URL,
+            NSPasteboard.PasteboardType("public.url")
+        ]
+
+        for type in stringTypes {
+            if let str = pb.string(forType: type),
+               !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return str
+            }
+        }
+
+        if let pbItems = pb.pasteboardItems {
+            for item in pbItems {
+                for type in stringTypes {
+                    if let str = item.string(forType: type),
+                       !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        return str
+                    }
+                }
+            }
+        }
+
+        if let rtfData = pb.data(forType: .rtf),
+           let attr = try? NSAttributedString(data: rtfData, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil) {
+            let plain = attr.string
+            if !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return plain
+            }
+        }
+
+        if let rtfdData = pb.data(forType: .rtfd),
+           let attr = try? NSAttributedString(data: rtfdData, options: [.documentType: NSAttributedString.DocumentType.rtfd], documentAttributes: nil) {
+            let plain = attr.string
+            if !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return plain
+            }
+        }
+
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: nil) as? [URL], !urls.isEmpty {
+            let joined = urls.map { $0.isFileURL ? $0.path : $0.absoluteString }.joined(separator: "\n")
+            if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return joined
+            }
+        }
+
+        return nil
+    }
+
+    private func decodeImage(fromData data: Data) -> NSImage? {
+        if let img = NSImage(data: data), img.size.width > 1 && img.size.height > 1 {
+            return img
+        }
+        if let src = CGImageSourceCreateWithData(data as CFData, nil),
+           let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+            let img = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
+            if img.size.width > 1 && img.size.height > 1 {
+                return img
+            }
+        }
+        return nil
+    }
+
+    private func extractImage(from pb: NSPasteboard) -> (image: NSImage, pngData: Data?)? {
+        let imageTypes: [NSPasteboard.PasteboardType] = [
+            .png,
+            NSPasteboard.PasteboardType("public.jpeg"),
+            NSPasteboard.PasteboardType("public.heic"),
+            NSPasteboard.PasteboardType("public.heif"),
+            NSPasteboard.PasteboardType("org.webp.webp"),
+            NSPasteboard.PasteboardType("com.compuserve.gif"),
+            .tiff,
+            NSPasteboard.PasteboardType("com.microsoft.bmp")
+        ]
+
+        for type in imageTypes {
+            if let data = pb.data(forType: type), let img = decodeImage(fromData: data) {
+                let png = (type == .png) ? data : extractPNGData(from: img, pasteboard: pb)
+                return (img, png)
+            }
+        }
+
         if let img = NSImage(pasteboard: pb), img.size.width > 1 && img.size.height > 1 {
-            let pngData = extractPNGData(from: img, pasteboard: pb)
-            let w = Int(img.size.width)
-            let h = Int(img.size.height)
-            let entry = ClipEntry(
-                title: "Imagem (\(w)×\(h) px)",
-                text: nil,
-                image: img,
-                pngData: pngData,
-                contentType: .image,
-                sourceApp: sourceName,
-                timestamp: .now
-            )
-            items.insert(entry, at: 0)
-            trimAndSave()
-            return
+            let png = extractPNGData(from: img, pasteboard: pb)
+            return (img, png)
         }
 
-        // 3. Fallback to string
-        if let str = pb.string(forType: .string),
-           !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            upsertTextItem(str, sourceApp: sourceName)
+        return nil
+    }
+
+    private func isProbablyImageOnlyCopy(pb: NSPasteboard, text: String) -> Bool {
+        let types = Set((pb.types ?? []).map { $0.rawValue })
+        let hasDirectImageType = types.contains("public.png") ||
+                                 types.contains("public.tiff") ||
+                                 types.contains("public.jpeg") ||
+                                 types.contains("public.heic") ||
+                                 types.contains("org.webp.webp") ||
+                                 types.contains("com.compuserve.gif")
+        guard hasDirectImageType else { return false }
+
+        // Apps de texto/planilha (Excel, Word, Notas, Pages) colocam RTF/RTFD junto com miniatura TIFF: prioriza o texto
+        let hasRichText = types.contains("public.rtf") ||
+                          types.contains("com.apple.flat-rtfd") ||
+                          types.contains("public.rtfd")
+        if hasRichText {
+            return false
+        }
+
+        // Em navegadores, "Copiar imagem" frequentemente envia apenas <img> no HTML + URL da imagem no texto
+        if let html = pb.string(forType: .html) {
+            let lower = html.lowercased()
+            if lower.contains("<table") || lower.contains("<tr") || lower.contains("<p") || lower.contains("<div") {
+                return false
+            }
+            if lower.contains("<img") && text.trimmingCharacters(in: .whitespacesAndNewlines).count < 260 {
+                return true
+            }
+        }
+
+        // Se o texto é apenas URL ou nome de arquivo de imagem junto aos bytes da imagem, prioriza a imagem
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.range(of: #"^(https?|file)://[^\s]+$"#, options: .regularExpression) != nil {
+            return true
+        }
+        let lowerExt = (trimmed as NSString).pathExtension.lowercased()
+        if !trimmed.contains("\n") && Self.imageFileExtensions.contains(lowerExt) {
+            return true
+        }
+
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        let imageFirstApps: Set<String> = [
+            "com.apple.Preview",
+            "com.figma.Desktop",
+            "com.adobe.Photoshop",
+            "com.bohemiancoding.sketch3",
+            "cc.ffitch.shottr",
+            "com.makeswift.cleanshot",
+            "pl.maketheweb.cleanshotx",
+            "com.apple.ScreenCapture"
+        ]
+        if imageFirstApps.contains(frontBundle) {
+            return true
+        }
+
+        return false
+    }
+
+    private func saveCapturedImage(
+        _ img: NSImage,
+        precomputedPng: Data? = nil,
+        pasteboard pb: NSPasteboard,
+        sourceName: String,
+        customTitle: String? = nil
+    ) {
+        let pngData = precomputedPng ?? extractPNGData(from: img, pasteboard: pb)
+        let w = Int(img.size.width)
+        let h = Int(img.size.height)
+        let title = customTitle.map { "\($0) (\(w)×\(h) px)" } ?? "Imagem (\(w)×\(h) px)"
+        let colors = Self.extractDominantColors(from: img, maxColors: 4)
+        let entry = ClipEntry(
+            title: title,
+            text: nil,
+            image: img,
+            pngData: pngData,
+            contentType: .image,
+            sourceApp: sourceName,
+            timestamp: .now,
+            dominantColors: colors.isEmpty ? nil : colors
+        )
+        items.insert(entry, at: 0)
+        trimAndSave()
+
+        if let ocrSourceData = pngData ?? img.tiffRepresentation {
+            let targetId = entry.id
+            Task.detached(priority: .userInitiated) {
+                let ocr = await Self.performVisionOCR(onImageData: ocrSourceData)
+                if let ocr = ocr, !ocr.isEmpty {
+                    await MainActor.run {
+                        if let idx = self.items.firstIndex(where: { $0.id == targetId }) {
+                            self.items[idx].ocrText = ocr
+                            self.saveHistory()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -780,13 +1078,38 @@ final class PasteboardManager: ObservableObject {
         if let directPng = pasteboard.data(forType: .png) {
             return directPng
         }
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff) else { return nil }
-        return rep.representation(using: .png, properties: [:])
+        if let tiff = image.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            return png
+        }
+        let targetSize = image.size
+        guard targetSize.width > 0, targetSize.height > 0,
+              let bitmap = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: Int(targetSize.width),
+                pixelsHigh: Int(targetSize.height),
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+              ) else {
+            return nil
+        }
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: bitmap) {
+            NSGraphicsContext.current = ctx
+            image.draw(in: NSRect(origin: .zero, size: targetSize))
+            ctx.flushGraphics()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        return bitmap.representation(using: .png, properties: [:])
     }
 
     func copyToPasteboard(_ entry: ClipEntry, showNotification: Bool = true) {
-        ignoreInternalCopy = true
         let pb = NSPasteboard.general
         pb.clearContents()
 
@@ -802,7 +1125,11 @@ final class PasteboardManager: ObservableObject {
             pb.setString(text, forType: .string)
         }
 
-        lastChangeCount = pb.changeCount
+        let currentCount = pb.changeCount
+        lastChangeCount = currentCount
+        ignoredInternalChangeCount = currentCount
+        pendingRetryChangeCount = nil
+        pendingRetryAttempts = 0
 
         if let idx = items.firstIndex(where: { $0.id == entry.id }) {
             items[idx].copyCount += 1
@@ -982,7 +1309,7 @@ final class PasteboardManager: ObservableObject {
 
     private func saveHistory() {
         AppDelegate.shared?.updateMenuBarCount(items.count)
-        let persisted: [PersistedClipEntry] = items.prefix(80).map { entry in
+        let persisted: [PersistedClipEntry] = items.prefix(120).map { entry in
             let b64 = entry.pngData?.base64EncodedString()
             return PersistedClipEntry(
                 id: entry.id,
@@ -994,7 +1321,9 @@ final class PasteboardManager: ObservableObject {
                 timestamp: entry.timestamp,
                 isPinned: entry.isPinned,
                 copyCount: entry.copyCount,
-                isSample: entry.isSample || isStarterSampleItem(entry)
+                isSample: entry.isSample || isStarterSampleItem(entry),
+                ocrText: entry.ocrText,
+                dominantColors: entry.dominantColors
             )
         }
         if let data = try? JSONEncoder().encode(persisted) {
@@ -1031,7 +1360,9 @@ final class PasteboardManager: ObservableObject {
                 timestamp: p.timestamp,
                 isPinned: p.isPinned,
                 copyCount: p.copyCount,
-                isSample: isSampleItem
+                isSample: isSampleItem,
+                ocrText: p.ocrText,
+                dominantColors: p.dominantColors
             )
         }
     }
@@ -1890,6 +2221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            PasteboardManager.shared.isValidTargetApp(front) {
             PasteboardManager.shared.updateLastActiveApp(front)
         }
+        PasteboardManager.shared.checkPasteboard()
         PasteboardManager.shared.isAccessibilityGranted = AXIsProcessTrusted()
 
         if !hasPositionedInitially || nearStatusItem {
