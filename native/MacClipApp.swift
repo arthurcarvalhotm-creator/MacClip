@@ -258,6 +258,7 @@ final class PasteboardManager: ObservableObject {
     }
     @Published var showBlockedAppsSheet: Bool = false
     @Published var expandedItemId: UUID? = nil
+    @Published var hoveredId: UUID? = nil
 
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
     private var ignoredInternalChangeCount: Int? = nil
@@ -1449,7 +1450,6 @@ final class PasteboardManager: ObservableObject {
 
 struct CompactPopupView: View {
     @ObservedObject var manager: PasteboardManager
-    @State private var hoveredId: UUID? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1724,7 +1724,7 @@ struct CompactPopupView: View {
     }
 
     private func itemRowView(item: ClipEntry) -> some View {
-        let isHovered = hoveredId == item.id
+        let isHovered = manager.hoveredId == item.id
         let isInserted = manager.lastInsertedId == item.id
         let rowBg = isInserted
             ? Color.green.opacity(0.18)
@@ -1758,9 +1758,9 @@ struct CompactPopupView: View {
         }
         .onHover { hovering in
             if hovering {
-                hoveredId = item.id
-            } else if hoveredId == item.id {
-                hoveredId = nil
+                manager.hoveredId = item.id
+            } else if manager.hoveredId == item.id {
+                manager.hoveredId = nil
             }
         }
     }
