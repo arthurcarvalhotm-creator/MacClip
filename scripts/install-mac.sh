@@ -55,9 +55,9 @@ cat << 'EOF' > "$BUILD_DIR/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.5.2</string>
+    <string>2.6.0</string>
     <key>CFBundleVersion</key>
-    <string>252</string>
+    <string>260</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -113,6 +113,22 @@ fi
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
+# Remove LaunchAgent legado e encerra instancia anterior antes de substituir /Applications/MacClip.app
+PLIST_PATH="$HOME/Library/LaunchAgents/com.macclip.clipboard.plist"
+if [[ -f "$PLIST_PATH" ]]; then
+  launchctl bootout "gui/$(id -u)" "$PLIST_PATH" >/dev/null 2>&1 || launchctl unload -w "$PLIST_PATH" >/dev/null 2>&1 || true
+  rm -f "$PLIST_PATH"
+fi
+
+osascript -e 'tell application id "com.macclip.clipboard" to quit' >/dev/null 2>&1 || true
+for _ in 1 2 3 4; do
+  if ! pgrep -x MacClip >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+pkill -x MacClip >/dev/null 2>&1 || true
+
 TARGET_INSTALL=""
 if [[ -w "/Applications" ]]; then
   rm -rf "/Applications/MacClip.app" 2>/dev/null || true
@@ -152,37 +168,6 @@ if [[ -d "$STANDALONE_DIR" || -d "$(dirname "$STANDALONE_DIR")" ]]; then
   fi
   if [[ -x "$LSREGISTER" && -d "/Applications/MacClip.app" ]]; then
     "$LSREGISTER" -u "$STANDALONE_DIR/MacClip.app" >/dev/null 2>&1 || true
-  fi
-fi
-
-# Configura inicializacao automatica com o macOS em segundo plano (LaunchAgent)
-LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
-PLIST_PATH="$LAUNCH_AGENTS_DIR/com.macclip.clipboard.plist"
-FINAL_BIN="${TARGET_INSTALL:-$TARGET_APP}/Contents/MacOS/MacClip"
-
-if [[ -f "$FINAL_BIN" ]] && mkdir -p "$LAUNCH_AGENTS_DIR" 2>/dev/null; then
-  cat << EOF_LAUNCH_PLIST > "$PLIST_PATH" 2>/dev/null || true
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.macclip.clipboard</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>$FINAL_BIN</string>
-        <string>--background</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>ProcessType</key>
-    <string>Interactive</string>
-</dict>
-</plist>
-EOF_LAUNCH_PLIST
-  if [[ -f "$PLIST_PATH" ]]; then
-    launchctl unload "$PLIST_PATH" >/dev/null 2>&1 || true
-    launchctl load -w "$PLIST_PATH" >/dev/null 2>&1 || true
   fi
 fi
 

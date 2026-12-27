@@ -5,10 +5,11 @@ import ApplicationServices
 import ServiceManagement
 @preconcurrency import Vision
 import ImageIO
+import UniformTypeIdentifiers
 
 // MARK: - Data Models
 
-enum ClipContentType: String, Codable {
+enum ClipContentType: String, Codable, Sendable {
     case text
     case code
     case url
@@ -50,8 +51,10 @@ struct ClipEntry: Identifiable, Equatable {
     let id: UUID
     var title: String
     var text: String?
-    var image: NSImage?
-    var pngData: Data?
+    var imageFileName: String?
+    var imageWidth: Int?
+    var imageHeight: Int?
+    var thumbnail: NSImage?
     var contentType: ClipContentType
     var sourceApp: String
     var timestamp: Date
@@ -65,8 +68,10 @@ struct ClipEntry: Identifiable, Equatable {
         id: UUID = UUID(),
         title: String,
         text: String? = nil,
-        image: NSImage? = nil,
-        pngData: Data? = nil,
+        imageFileName: String? = nil,
+        imageWidth: Int? = nil,
+        imageHeight: Int? = nil,
+        thumbnail: NSImage? = nil,
         contentType: ClipContentType = .text,
         sourceApp: String = "macOS",
         timestamp: Date = .now,
@@ -79,8 +84,10 @@ struct ClipEntry: Identifiable, Equatable {
         self.id = id
         self.title = title
         self.text = text
-        self.image = image
-        self.pngData = pngData
+        self.imageFileName = imageFileName
+        self.imageWidth = imageWidth
+        self.imageHeight = imageHeight
+        self.thumbnail = thumbnail
         self.contentType = contentType
         self.sourceApp = sourceApp
         self.timestamp = timestamp
@@ -95,6 +102,9 @@ struct ClipEntry: Identifiable, Equatable {
         lhs.id == rhs.id &&
         lhs.title == rhs.title &&
         lhs.text == rhs.text &&
+        lhs.imageFileName == rhs.imageFileName &&
+        lhs.imageWidth == rhs.imageWidth &&
+        lhs.imageHeight == rhs.imageHeight &&
         lhs.isPinned == rhs.isPinned &&
         lhs.copyCount == rhs.copyCount &&
         lhs.timestamp == rhs.timestamp &&
@@ -104,11 +114,11 @@ struct ClipEntry: Identifiable, Equatable {
     }
 }
 
-struct PersistedClipEntry: Codable {
+struct PersistedClipEntry: Codable, Sendable {
     let id: UUID
     let title: String
     let text: String?
-    let pngBase64: String?
+    var pngBase64: String? = nil // Legacy decode-only; always written as nil going forward
     let contentType: ClipContentType
     let sourceApp: String
     let timestamp: Date
@@ -117,6 +127,156 @@ struct PersistedClipEntry: Codable {
     var isSample: Bool? = false
     var ocrText: String? = nil
     var dominantColors: [String]? = nil
+    var imageFileName: String? = nil
+    var imageWidth: Int? = nil
+    var imageHeight: Int? = nil
+}
+
+// MARK: - ImageIO & Lazy Pasteboard Helpers (File Scope / Non-MainActor)
+
+private let jpegPasteboardType = NSPasteboard.PasteboardType("public.jpeg")
+
+private struct ImagePayload {
+    let data: Data
+    let ext: String
+    let width: Int
+    let height: Int
+    let thumbnail: NSImage
+}
+
+private enum ImageExtractionResult {
+    case none
+    case oversized
+    case captured(ImagePayload)
+}
+
+private func imageDimensions(from source: CGImageSource) -> (width: Int, height: Int)? {
+    guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let rawWidth = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+          let rawHeight = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue else {
+        return nil
+    }
+    let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+    if (5...8).contains(orientation) {
+        return (rawHeight, rawWidth)
+    }
+    return (rawWidth, rawHeight)
+}
+
+private func makeThumbnailAndDimensions(from source: CGImageSource, maxPixelSize: Int = 84) -> (thumbnail: NSImage, width: Int, height: Int)? {
+    let options: [CFString: Any] = [
+        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceShouldCacheImmediately: true
+    ]
+    guard let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+        return nil
+    }
+    let dims = imageDimensions(from: source) ?? (width: cgThumb.width, height: cgThumb.height)
+    guard dims.width > 1 && dims.height > 1 else {
+        return nil
+    }
+    let thumb = NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
+    return (thumb, dims.width, dims.height)
+}
+
+private func makeThumbnailAndDimensions(from data: Data, maxPixelSize: Int = 84) -> (thumbnail: NSImage, width: Int, height: Int)? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    return makeThumbnailAndDimensions(from: source, maxPixelSize: maxPixelSize)
+}
+
+private func makeThumbnailAndDimensions(from url: URL, maxPixelSize: Int = 84) -> (thumbnail: NSImage, width: Int, height: Int)? {
+    let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, options as CFDictionary) else { return nil }
+    return makeThumbnailAndDimensions(from: source, maxPixelSize: maxPixelSize)
+}
+
+private func encodeCGImage(_ cgImage: CGImage, to type: UTType, jpegQuality: CGFloat = 0.85, orientation: NSNumber? = nil) -> Data? {
+    let outData = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(outData, type.identifier as CFString, 1, nil) else {
+        return nil
+    }
+    var props: [CFString: Any] = [:]
+    if type == .jpeg {
+        props[kCGImageDestinationLossyCompressionQuality] = jpegQuality
+    }
+    if let orientation = orientation {
+        props[kCGImagePropertyOrientation] = orientation
+    }
+    CGImageDestinationAddImage(dest, cgImage, props.isEmpty ? nil : (props as CFDictionary))
+    guard CGImageDestinationFinalize(dest) else {
+        return nil
+    }
+    return outData as Data
+}
+
+private func transcodeImageData(_ rawData: Data, to type: UTType, jpegQuality: CGFloat = 0.85) -> Data? {
+    guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
+          let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        return nil
+    }
+    let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+    let orientation = props?[kCGImagePropertyOrientation] as? NSNumber
+    return encodeCGImage(cgImage, to: type, jpegQuality: jpegQuality, orientation: orientation)
+}
+
+private func writePersistedSnapshot(_ snapshot: [PersistedClipEntry], to url: URL) {
+    if let data = try? JSONEncoder().encode(snapshot) {
+        try? data.write(to: url, options: .atomic)
+    }
+}
+
+final class LazyImagePasteboardProvider: NSObject, NSPasteboardItemDataProvider, @unchecked Sendable {
+    let imageData: Data
+    let isJPEG: Bool
+    private let onFinished: @MainActor (LazyImagePasteboardProvider) -> Void
+
+    init(
+        imageData: Data,
+        isJPEG: Bool,
+        onFinished: @escaping @MainActor (LazyImagePasteboardProvider) -> Void
+    ) {
+        self.imageData = imageData
+        self.isJPEG = isJPEG
+        self.onFinished = onFinished
+        super.init()
+    }
+
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+        if type == .png {
+            if !isJPEG {
+                item.setData(imageData, forType: type)
+            } else if let png = transcodeImageData(imageData, to: .png) {
+                item.setData(png, forType: type)
+            }
+        } else if type == jpegPasteboardType {
+            if isJPEG {
+                item.setData(imageData, forType: type)
+            } else if let jpg = transcodeImageData(imageData, to: .jpeg, jpegQuality: 0.85) {
+                item.setData(jpg, forType: type)
+            }
+        } else if type == .tiff {
+            if let tiff = transcodeImageData(imageData, to: .tiff) {
+                item.setData(tiff, forType: type)
+            }
+        }
+    }
+
+    func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
+        let callback = onFinished
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                callback(self)
+            }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    callback(self)
+                }
+            }
+        }
+    }
 }
 
 enum PopupFilter: String, CaseIterable {
@@ -146,6 +306,7 @@ final class FloatingClipPanel: NSPanel {
 
     override func orderOut(_ sender: Any?) {
         AppDelegate.shared?.stopOutsideClickMonitoring()
+        PasteboardManager.shared.setPanelVisible(false)
         super.orderOut(sender)
     }
 
@@ -184,13 +345,50 @@ final class FloatingClipPanel: NSPanel {
 final class PasteboardManager: ObservableObject {
     static let shared = PasteboardManager()
 
-    @Published var items: [ClipEntry] = [] {
+    private static let activePollInterval: TimeInterval = 0.5
+    private static let activePollTolerance: TimeInterval = 0.15
+    private static let idlePollInterval: TimeInterval = 1.75
+    private static let idlePollTolerance: TimeInterval = 0.5
+    private static let idleBackoffDelay: TimeInterval = 30.0
+    private static let maxImageBytes: Int = 15 * 1024 * 1024
+    private static let maxReadableImageFileBytes: Int = 50 * 1024 * 1024
+    private static let maxTextBytes: Int = 2 * 1024 * 1024
+
+    private var isPanelVisible = false
+    private var isFilterCacheDirty = true
+    private var lastMenuBarCount: Int = -1
+    private var displayedTargetAppPid: pid_t? = nil
+    private var appIconCache: [String: NSImage] = [:]
+
+    private(set) var items: [ClipEntry] = [] {
         didSet {
-            AppDelegate.shared?.updateMenuBarCount(items.count)
+            handleItemsChanged()
         }
     }
-    @Published var searchQuery: String = ""
-    @Published var activeFilter: PopupFilter = .all
+    @Published private(set) var filteredItems: [ClipEntry] = []
+    @Published private(set) var hasActiveSampleItems: Bool = false
+    @Published var searchQuery: String = "" {
+        didSet {
+            if searchQuery != oldValue {
+                if isPanelVisible {
+                    recomputeFilteredItems()
+                } else {
+                    isFilterCacheDirty = true
+                }
+            }
+        }
+    }
+    @Published var activeFilter: PopupFilter = .all {
+        didSet {
+            if activeFilter != oldValue {
+                if isPanelVisible {
+                    recomputeFilteredItems()
+                } else {
+                    isFilterCacheDirty = true
+                }
+            }
+        }
+    }
     @Published var autoPasteAtCursor: Bool = {
         if UserDefaults.standard.object(forKey: "macclip_auto_paste_cursor") == nil {
             return true // Por padrão, ativo: 1 clique insere diretamente no cursor
@@ -210,6 +408,7 @@ final class PasteboardManager: ObservableObject {
     }() {
         didSet {
             UserDefaults.standard.set(keepPopupOpenAfterPaste, forKey: "macclip_keep_open_after_paste")
+            AppDelegate.shared?.syncOutsideClickMonitoring()
             showBanner(keepPopupOpenAfterPaste ? "Modo Fixo: pop-up permanecerá aberto na tela" : "Auto-Fechar: fechará ao colar ou clicar fora")
         }
     }
@@ -224,9 +423,15 @@ final class PasteboardManager: ObservableObject {
             showBanner(startMinimized ? "✓ Iniciará minimizado em segundo plano" : "Iniciará com pop-up aberto na tela")
         }
     }
-    @Published var alwaysOnTop: Bool = true {
+    var alwaysOnTop: Bool = true {
         didSet {
             AppDelegate.shared?.updatePanelLevel(alwaysOnTop: alwaysOnTop)
+        }
+    }
+    private let ocrEnabledKey = "macclip_ocr_enabled"
+    var isOCREnabled: Bool = UserDefaults.standard.bool(forKey: "macclip_ocr_enabled") {
+        didSet {
+            UserDefaults.standard.set(isOCREnabled, forKey: ocrEnabledKey)
         }
     }
     @Published var lastInsertedId: UUID? = nil
@@ -238,7 +443,7 @@ final class PasteboardManager: ObservableObject {
     @Published var showQuickTestPad: Bool = false
     @Published var testPadText: String = "Clique aqui ou em qualquer app do Mac (Notas, VS Code, Safari, WhatsApp) e depois clique em um item acima para inserir diretamente no cursor!"
 
-    @Published var blockedApps: [String] = {
+    var blockedApps: [String] = {
         let key = "macclip_blocked_bundles"
         if let saved = UserDefaults.standard.stringArray(forKey: key) {
             return saved
@@ -256,9 +461,8 @@ final class PasteboardManager: ObservableObject {
             UserDefaults.standard.set(blockedApps, forKey: "macclip_blocked_bundles")
         }
     }
-    @Published var showBlockedAppsSheet: Bool = false
-    @Published var expandedItemId: UUID? = nil
-    @Published var hoveredId: UUID? = nil
+    var showBlockedAppsSheet: Bool = false
+    var expandedItemId: UUID? = nil
 
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
     private var ignoredInternalChangeCount: Int? = nil
@@ -266,7 +470,15 @@ final class PasteboardManager: ObservableObject {
     private var pendingRetryAttempts: Int = 0
     private var lastActiveApp: NSRunningApplication? = nil
     private var clipboardTimer: Timer?
+    private var currentPollInterval: TimeInterval = 0
+    private var lastActivityTime: Date = Date()
+    private var isSystemSleeping: Bool = false
+    private var isScreenSleeping: Bool = false
+    private var activePasteboardProvider: LazyImagePasteboardProvider? = nil
     private let storageURL: URL
+    private let imagesDirURL: URL
+    private let persistenceQueue = DispatchQueue(label: "com.macclip.persistence", qos: .utility)
+    private var saveWorkItem: DispatchWorkItem? = nil
 
     // MARK: - Blocked Apps Management
 
@@ -322,130 +534,37 @@ final class PasteboardManager: ObservableObject {
         return nil
     }
 
-    // MARK: - Apple Vision OCR & Color Palette Extraction
+    // MARK: - Apple Vision OCR (Opt-In)
 
-    static func performVisionOCR(onImageData data: Data) async -> String? {
+    nonisolated private static func performVisionOCR(onImageData data: Data) -> String? {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil),
               let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
             return nil
         }
-        return await performVisionOCR(onCGImage: cgImage)
-    }
+        var recognizedText: String? = nil
+        let request = VNRecognizeTextRequest { req, err in
+            guard err == nil, let observations = req.results as? [VNRecognizedTextObservation] else {
+                return
+            }
+            let recognizedStrings = observations.compactMap { $0.topCandidates(1).first?.string }
+            let text = recognizedStrings.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                recognizedText = text
+            }
+        }
+        request.recognitionLevel = .fast
+        request.usesLanguageCorrection = false
+        if #available(macOS 13.0, *) {
+            request.recognitionLanguages = ["pt-BR", "en-US"]
+        }
 
-    static func performVisionOCR(on image: NSImage) async -> String? {
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let cgImage = rep.cgImage else {
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
             return nil
         }
-        return await performVisionOCR(onCGImage: cgImage)
-    }
-
-    static func performVisionOCR(onCGImage cgImage: CGImage) async -> String? {
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let request = VNRecognizeTextRequest { req, err in
-                    guard err == nil, let observations = req.results as? [VNRecognizedTextObservation] else {
-                        continuation.resume(returning: nil)
-                        return
-                    }
-                    let recognizedStrings = observations.compactMap { $0.topCandidates(1).first?.string }
-                    let text = recognizedStrings.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                    continuation.resume(returning: text.isEmpty ? nil : text)
-                }
-                request.recognitionLevel = .accurate
-                request.usesLanguageCorrection = true
-                if #available(macOS 13.0, *) {
-                    request.recognitionLanguages = ["pt-BR", "en-US", "es-ES"]
-                }
-
-                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-                do {
-                    try handler.perform([request])
-                } catch {
-                    continuation.resume(returning: nil)
-                }
-            }
-        }
-    }
-
-    static func extractDominantColors(from image: NSImage, maxColors: Int = 4) -> [String] {
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let cgImage = rep.cgImage else {
-            return []
-        }
-
-        let sampleWidth = 32
-        let sampleHeight = 32
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        var rawData = [UInt8](repeating: 0, count: sampleWidth * sampleHeight * 4)
-
-        guard let context = CGContext(
-            data: &rawData,
-            width: sampleWidth,
-            height: sampleHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: sampleWidth * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return []
-        }
-
-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleWidth, height: sampleHeight))
-
-        var buckets: [String: (count: Int, r: Int, g: Int, b: Int)] = [:]
-
-        for y in 0..<sampleHeight {
-            for x in 0..<sampleWidth {
-                let offset = (y * sampleWidth + x) * 4
-                let alpha = Int(rawData[offset + 3])
-                guard alpha > 60 else { continue } // Ignora pixels transparentes
-
-                let r = Int(rawData[offset])
-                let g = Int(rawData[offset + 1])
-                let b = Int(rawData[offset + 2])
-
-                // Quantiza para agrupar tons similares
-                let qr = (r / 28) * 28
-                let qg = (g / 28) * 28
-                let qb = (b / 28) * 28
-                let key = String(format: "#%02X%02X%02X", qr, qg, qb)
-
-                if let existing = buckets[key] {
-                    buckets[key] = (existing.count + 1, existing.r + r, existing.g + g, existing.b + b)
-                } else {
-                    buckets[key] = (1, r, g, b)
-                }
-            }
-        }
-
-        let sorted = buckets.values.sorted { $0.count > $1.count }
-        var result: [String] = []
-
-        for bucket in sorted {
-            let avgR = bucket.r / bucket.count
-            let avgG = bucket.g / bucket.count
-            let avgB = bucket.b / bucket.count
-            let hex = String(format: "#%02X%02X%02X", avgR, avgG, avgB)
-
-            let isDistinct = !result.contains { existing in
-                guard let c1 = NSColor(hexString: existing),
-                      let c2 = NSColor(hexString: hex) else { return false }
-                let dr = (c1.redComponent - c2.redComponent) * 255
-                let dg = (c1.greenComponent - c2.greenComponent) * 255
-                let db = (c1.blueComponent - c2.blueComponent) * 255
-                return sqrt(dr * dr + dg * dg + db * db) < 32
-            }
-
-            if isDistinct {
-                result.append(hex)
-                if result.count >= maxColors { break }
-            }
-        }
-
-        return result
+        return recognizedText
     }
 
     // MARK: - Text Transformations
@@ -493,7 +612,7 @@ final class PasteboardManager: ObservableObject {
             items[idx].timestamp = .now
             copyToPasteboard(items[idx], showNotification: false)
             showBanner("✓ \(transform.title): aplicado!")
-            saveHistory()
+            scheduleSaveHistory()
         }
     }
 
@@ -506,15 +625,18 @@ final class PasteboardManager: ObservableObject {
         return false
     }
 
-    var hasActiveSampleItems: Bool {
+    func currentHasActiveSampleItems() -> Bool {
         items.contains(where: { isStarterSampleItem($0) })
     }
 
     init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let folder = appSupport.appendingPathComponent("MacClip", isDirectory: true)
+        let imagesFolder = folder.appendingPathComponent("images", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: imagesFolder, withIntermediateDirectories: true)
         self.storageURL = folder.appendingPathComponent("history_v2.json")
+        self.imagesDirURL = imagesFolder
 
         syncTCCForCurrentBinaryIfNeeded()
         loadHistory()
@@ -523,12 +645,29 @@ final class PasteboardManager: ObservableObject {
         let samplesDismissed = UserDefaults.standard.bool(forKey: "macclip_samples_dismissed")
 
         if samplesDismissed {
-            items.removeAll { isStarterSampleItem($0) }
-            saveHistory()
+            let removedFiles = items.filter { isStarterSampleItem($0) }.compactMap(\.imageFileName)
+            if !removedFiles.isEmpty || items.contains(where: { isStarterSampleItem($0) }) {
+                items.removeAll { isStarterSampleItem($0) }
+                deleteImageFiles(removedFiles)
+                scheduleSaveHistory()
+            }
         } else if items.isEmpty && !hasSeededBefore {
             seedStarterItems()
         }
 
+        let activeFiles = Set(items.compactMap(\.imageFileName))
+        let dirURL = imagesDirURL
+        persistenceQueue.async {
+            let fm = FileManager.default
+            guard let contents = try? fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil) else { return }
+            for fileURL in contents {
+                if !activeFiles.contains(fileURL.lastPathComponent) {
+                    try? fm.removeItem(at: fileURL)
+                }
+            }
+        }
+
+        hasActiveSampleItems = currentHasActiveSampleItems()
         captureCurrentPasteboardIfNeeded()
         setupActiveAppTracking()
         startMonitoring()
@@ -575,7 +714,7 @@ final class PasteboardManager: ObservableObject {
     private func setupActiveAppTracking() {
         if let front = NSWorkspace.shared.frontmostApplication,
            isValidTargetApp(front) {
-            updateLastActiveApp(front)
+            lastActiveApp = front
         }
 
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -583,54 +722,167 @@ final class PasteboardManager: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] notification in
-            guard let self = self else { return }
-            if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-               app.bundleIdentifier != Bundle.main.bundleIdentifier {
-                Task { @MainActor in
-                    self.isAccessibilityGranted = AXIsProcessTrusted()
-                    if self.isValidTargetApp(app) {
-                        self.updateLastActiveApp(app)
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                if let app = app, self.isValidTargetApp(app) {
+                    self.lastActiveApp = app
+                    if self.isPanelVisible {
+                        self.refreshVisibleTargetAppUI()
                     }
                 }
+                self.recordUserActivity()
+                self.checkPasteboard()
+                self.rescheduleTimerIfNeeded()
             }
         }
     }
 
-    func updateLastActiveApp(_ app: NSRunningApplication) {
-        guard isValidTargetApp(app) else { return }
-        self.lastActiveApp = app
-        self.targetAppName = app.localizedName ?? "Aplicativo Ativo"
-        self.targetAppIcon = app.icon
+    private func recordUserActivity() {
+        lastActivityTime = Date()
+    }
+
+    private func refreshVisibleTargetAppUI() {
+        guard isPanelVisible, let app = lastActiveApp, isValidTargetApp(app) else { return }
+        let newName = app.localizedName ?? "Aplicativo Ativo"
+        if newName != targetAppName {
+            targetAppName = newName
+        }
+        let pid = app.processIdentifier
+        if pid != displayedTargetAppPid {
+            displayedTargetAppPid = pid
+            if let bundleId = app.bundleIdentifier {
+                if let cached = appIconCache[bundleId] {
+                    targetAppIcon = cached
+                } else if let icon = app.icon {
+                    appIconCache[bundleId] = icon
+                    targetAppIcon = icon
+                } else {
+                    targetAppIcon = nil
+                }
+            } else {
+                targetAppIcon = app.icon
+            }
+        }
+    }
+
+    func setPanelVisible(_ visible: Bool) {
+        if visible {
+            isPanelVisible = true
+            recordUserActivity()
+            checkPasteboard()
+            let trusted = AXIsProcessTrusted()
+            if trusted != isAccessibilityGranted {
+                isAccessibilityGranted = trusted
+            }
+            if let front = NSWorkspace.shared.frontmostApplication, isValidTargetApp(front) {
+                lastActiveApp = front
+            }
+            refreshVisibleTargetAppUI()
+            if isFilterCacheDirty {
+                recomputeFilteredItems()
+            }
+            rescheduleTimerIfNeeded()
+        } else {
+            guard isPanelVisible else { return }
+            isPanelVisible = false
+            if statusBanner != nil {
+                statusBanner = nil
+            }
+            rescheduleTimerIfNeeded()
+        }
     }
 
     private func startMonitoring() {
-        clipboardTimer?.invalidate()
-        let timer = Timer(timeInterval: 0.18, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+        rescheduleTimerIfNeeded()
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
                 guard let self = self else { return }
-                self.checkPasteboard()
-                let trusted = AXIsProcessTrusted()
-                if trusted != self.isAccessibilityGranted {
-                    self.isAccessibilityGranted = trusted
-                }
-                if let front = NSWorkspace.shared.frontmostApplication,
-                   self.isValidTargetApp(front) {
-                    self.updateLastActiveApp(front)
-                }
+                self.isSystemSleeping = true
+                self.rescheduleTimerIfNeeded()
             }
         }
-        RunLoop.main.add(timer, forMode: .common)
-        self.clipboardTimer = timer
-
-        NSWorkspace.shared.notificationCenter.addObserver(
+        wsCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                self?.checkPasteboard()
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                self.isSystemSleeping = false
+                self.resumeAfterWakeIfReady()
             }
         }
+        wsCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                self.isScreenSleeping = true
+                self.rescheduleTimerIfNeeded()
+            }
+        }
+        wsCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                self.isScreenSleeping = false
+                self.resumeAfterWakeIfReady()
+            }
+        }
+    }
+
+    private func resumeAfterWakeIfReady() {
+        guard !isSystemSleeping && !isScreenSleeping else { return }
+        recordUserActivity()
+        checkPasteboard()
+        rescheduleTimerIfNeeded()
+    }
+
+    private func rescheduleTimerIfNeeded() {
+        if isSystemSleeping || isScreenSleeping {
+            if clipboardTimer != nil {
+                clipboardTimer?.invalidate()
+                clipboardTimer = nil
+                currentPollInterval = 0
+            }
+            return
+        }
+
+        let isActive = isPanelVisible
+            || pendingRetryChangeCount != nil
+            || Date().timeIntervalSince(lastActivityTime) < Self.idleBackoffDelay
+        let desiredInterval = isActive ? Self.activePollInterval : Self.idlePollInterval
+        let desiredTolerance = isActive ? Self.activePollTolerance : Self.idlePollTolerance
+
+        guard desiredInterval != currentPollInterval || clipboardTimer == nil else { return }
+
+        clipboardTimer?.invalidate()
+        currentPollInterval = desiredInterval
+        let timer = Timer(timeInterval: desiredInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.onMonitoringTimerTick()
+            }
+        }
+        timer.tolerance = desiredTolerance
+        RunLoop.main.add(timer, forMode: .default)
+        self.clipboardTimer = timer
+    }
+
+    private func onMonitoringTimerTick() {
+        checkPasteboard()
+        rescheduleTimerIfNeeded()
     }
 
     func requestAccessibilityPermission(promptUser: Bool = true) {
@@ -651,6 +903,7 @@ final class PasteboardManager: ObservableObject {
         UserDefaults.standard.set(true, forKey: "macclip_ax_banner_dismissed_v3")
         self.bannerDismissed = true
         self.isAccessibilityGranted = AXIsProcessTrusted()
+        flushPendingSave()
         // Relaunch app cleanly so macOS WindowServer attaches the new Accessibility token to the fresh process
         let bundlePath = Bundle.main.bundlePath
         let task = Process()
@@ -660,7 +913,25 @@ final class PasteboardManager: ObservableObject {
         NSApplication.shared.terminate(nil)
     }
 
-    var filteredItems: [ClipEntry] {
+    private func handleItemsChanged() {
+        let count = items.count
+        if count != lastMenuBarCount {
+            lastMenuBarCount = count
+            AppDelegate.shared?.updateMenuBarCount(count)
+        }
+        isFilterCacheDirty = true
+        if isPanelVisible {
+            recomputeFilteredItems()
+        }
+    }
+
+    private func recomputeFilteredItems() {
+        isFilterCacheDirty = false
+        let newHasSamples = currentHasActiveSampleItems()
+        if newHasSamples != hasActiveSampleItems {
+            hasActiveSampleItems = newHasSamples
+        }
+
         let categoryFiltered = items.filter { entry in
             switch activeFilter {
             case .all: return true
@@ -676,15 +947,22 @@ final class PasteboardManager: ObservableObject {
         }
 
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return sorted }
+        let result: [ClipEntry]
+        if query.isEmpty {
+            result = sorted
+        } else {
+            result = sorted.filter { entry in
+                if entry.title.localizedCaseInsensitiveContains(query) { return true }
+                if let text = entry.text, text.localizedCaseInsensitiveContains(query) { return true }
+                if entry.sourceApp.localizedCaseInsensitiveContains(query) { return true }
+                if let ocr = entry.ocrText, ocr.localizedCaseInsensitiveContains(query) { return true }
+                if let colors = entry.dominantColors, colors.contains(where: { $0.localizedCaseInsensitiveContains(query) }) { return true }
+                return false
+            }
+        }
 
-        return sorted.filter { entry in
-            if entry.title.localizedCaseInsensitiveContains(query) { return true }
-            if let text = entry.text, text.localizedCaseInsensitiveContains(query) { return true }
-            if entry.sourceApp.localizedCaseInsensitiveContains(query) { return true }
-            if let ocr = entry.ocrText, ocr.localizedCaseInsensitiveContains(query) { return true }
-            if let colors = entry.dominantColors, colors.contains(where: { $0.localizedCaseInsensitiveContains(query) }) { return true }
-            return false
+        if result != filteredItems {
+            filteredItems = result
         }
     }
 
@@ -719,7 +997,8 @@ final class PasteboardManager: ObservableObject {
     private func captureCurrentPasteboardIfNeeded() {
         let pb = NSPasteboard.general
         if let str = extractText(from: pb),
-           !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+           !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           str.utf8.count <= Self.maxTextBytes {
             if !items.contains(where: { $0.text == str }) {
                 let type = detectType(for: str)
                 let entry = ClipEntry(
@@ -730,7 +1009,7 @@ final class PasteboardManager: ObservableObject {
                     timestamp: .now
                 )
                 items.insert(entry, at: 0)
-                saveHistory()
+                scheduleSaveHistory()
             }
         }
         lastChangeCount = pb.changeCount
@@ -754,6 +1033,10 @@ final class PasteboardManager: ObservableObject {
             return
         }
         ignoredInternalChangeCount = nil
+
+        if isNewChange {
+            recordUserActivity()
+        }
 
         if let front = NSWorkspace.shared.frontmostApplication,
            let bundleId = front.bundleIdentifier,
@@ -788,11 +1071,80 @@ final class PasteboardManager: ObservableObject {
             pendingRetryAttempts = 1
         }
 
-        if pendingRetryAttempts >= 5 {
+        if pendingRetryAttempts >= 3 {
             lastChangeCount = currentCount
             pendingRetryChangeCount = nil
             pendingRetryAttempts = 0
         }
+    }
+
+    private func prepareBoundedImagePayload(rawData: Data, preferredExt: String) -> ImageExtractionResult {
+        guard !rawData.isEmpty else { return .none }
+        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
+              let dims = imageDimensions(from: source),
+              dims.width > 1 && dims.height > 1 else {
+            return .none
+        }
+
+        let normalizedExt = preferredExt.lowercased() == "jpeg" ? "jpg" : preferredExt.lowercased()
+        let finalData: Data
+        let finalExt: String
+
+        if normalizedExt == "png" || normalizedExt == "jpg" {
+            if rawData.count <= Self.maxImageBytes {
+                finalData = rawData
+                finalExt = normalizedExt
+            } else {
+                guard let jpeg = transcodeImageData(rawData, to: .jpeg, jpegQuality: 0.85),
+                      jpeg.count <= Self.maxImageBytes else {
+                    return .oversized
+                }
+                finalData = jpeg
+                finalExt = "jpg"
+            }
+        } else if rawData.count > Self.maxImageBytes {
+            guard let jpeg = transcodeImageData(rawData, to: .jpeg, jpegQuality: 0.85),
+                  jpeg.count <= Self.maxImageBytes else {
+                return .oversized
+            }
+            finalData = jpeg
+            finalExt = "jpg"
+        } else if let png = transcodeImageData(rawData, to: .png), png.count <= Self.maxImageBytes {
+            finalData = png
+            finalExt = "png"
+        } else if let jpeg = transcodeImageData(rawData, to: .jpeg, jpegQuality: 0.85),
+                  jpeg.count <= Self.maxImageBytes {
+            finalData = jpeg
+            finalExt = "jpg"
+        } else {
+            return .oversized
+        }
+
+        guard finalData.count <= Self.maxImageBytes else {
+            return .oversized
+        }
+        guard let info = makeThumbnailAndDimensions(from: finalData, maxPixelSize: 84) else {
+            return .none
+        }
+
+        return .captured(ImagePayload(
+            data: finalData,
+            ext: finalExt,
+            width: info.width,
+            height: info.height,
+            thumbnail: info.thumbnail
+        ))
+    }
+
+    private func loadBoundedImagePayload(fromFileURL fileURL: URL, preferredExt: String) -> ImageExtractionResult {
+        if let fileSize = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           fileSize > Self.maxReadableImageFileBytes {
+            return .oversized
+        }
+        guard let rawData = try? Data(contentsOf: fileURL) else {
+            return .none
+        }
+        return prepareBoundedImagePayload(rawData: rawData, preferredExt: preferredExt)
     }
 
     @discardableResult
@@ -806,22 +1158,42 @@ final class PasteboardManager: ObservableObject {
                                  fileURL.path.contains("/tmp/") ||
                                  fileURL.path.contains("/Caches/")
                 if Self.imageFileExtensions.contains(ext) {
-                    if let img = NSImage(contentsOf: fileURL), img.size.width > 1 && img.size.height > 1 {
-                        saveCapturedImage(img, pasteboard: pb, sourceName: sourceName, customTitle: fileURL.lastPathComponent)
+                    switch loadBoundedImagePayload(fromFileURL: fileURL, preferredExt: ext) {
+                    case .captured(let payload):
+                        saveCapturedImage(payload, sourceName: sourceName, customTitle: fileURL.lastPathComponent)
                         return true
+                    case .oversized:
+                        return true
+                    case .none:
+                        break
                     }
-                    if let imgResult = extractImage(from: pb) {
-                        saveCapturedImage(imgResult.image, precomputedPng: imgResult.pngData, pasteboard: pb, sourceName: sourceName, customTitle: fileURL.lastPathComponent)
+                    switch extractImage(from: pb) {
+                    case .captured(let payload):
+                        saveCapturedImage(payload, sourceName: sourceName, customTitle: fileURL.lastPathComponent)
                         return true
+                    case .oversized:
+                        return true
+                    case .none:
+                        break
                     }
                 } else if isTempFile {
-                    if let imgResult = extractImage(from: pb) {
-                        saveCapturedImage(imgResult.image, precomputedPng: imgResult.pngData, pasteboard: pb, sourceName: sourceName, customTitle: fileURL.lastPathComponent)
+                    switch extractImage(from: pb) {
+                    case .captured(let payload):
+                        saveCapturedImage(payload, sourceName: sourceName, customTitle: fileURL.lastPathComponent)
                         return true
+                    case .oversized:
+                        return true
+                    case .none:
+                        break
                     }
-                    if let img = NSImage(contentsOf: fileURL), img.size.width > 1 && img.size.height > 1 {
-                        saveCapturedImage(img, pasteboard: pb, sourceName: sourceName, customTitle: fileURL.lastPathComponent)
+                    switch loadBoundedImagePayload(fromFileURL: fileURL, preferredExt: ext) {
+                    case .captured(let payload):
+                        saveCapturedImage(payload, sourceName: sourceName, customTitle: fileURL.lastPathComponent)
                         return true
+                    case .oversized:
+                        return true
+                    case .none:
+                        break
                     }
                 }
             }
@@ -830,34 +1202,49 @@ final class PasteboardManager: ObservableObject {
             let joinedPaths = fileURLs.map { $0.path }.joined(separator: "\n")
             if let text = extractText(from: pb), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let candidate = (text == fileURLs.first?.lastPathComponent) ? joinedPaths : text
-                upsertTextItem(candidate, sourceApp: sourceName)
+                if candidate.utf8.count <= Self.maxTextBytes {
+                    upsertTextItem(candidate, sourceApp: sourceName)
+                }
                 return true
             } else if !joinedPaths.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                upsertTextItem(joinedPaths, sourceApp: sourceName)
+                if joinedPaths.utf8.count <= Self.maxTextBytes {
+                    upsertTextItem(joinedPaths, sourceApp: sourceName)
+                }
                 return true
             }
         }
 
-        // 2. Extrai texto e/ou imagem presentes no pasteboard
+        // 2. Extrai texto primeiro; só extrai imagem se não houver texto ou se for cópia de imagem
         let extractedText = extractText(from: pb)
         let hasText = extractedText != nil && !(extractedText!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        let extractedImg = extractImage(from: pb)
 
         if let text = extractedText, hasText {
-            if let imgResult = extractedImg, isProbablyImageOnlyCopy(pb: pb, text: text) {
-                saveCapturedImage(imgResult.image, precomputedPng: imgResult.pngData, pasteboard: pb, sourceName: sourceName)
-                return true
+            if isProbablyImageOnlyCopy(pb: pb, text: text) {
+                switch extractImage(from: pb) {
+                case .captured(let payload):
+                    saveCapturedImage(payload, sourceName: sourceName)
+                    return true
+                case .oversized:
+                    return true
+                case .none:
+                    break
+                }
             }
-            upsertTextItem(text, sourceApp: sourceName)
+            if text.utf8.count <= Self.maxTextBytes {
+                upsertTextItem(text, sourceApp: sourceName)
+            }
             return true
         }
 
-        if let imgResult = extractedImg {
-            saveCapturedImage(imgResult.image, precomputedPng: imgResult.pngData, pasteboard: pb, sourceName: sourceName)
+        switch extractImage(from: pb) {
+        case .captured(let payload):
+            saveCapturedImage(payload, sourceName: sourceName)
             return true
+        case .oversized:
+            return true
+        case .none:
+            return false
         }
-
-        return false
     }
 
     private func extractText(from pb: NSPasteboard) -> String? {
@@ -888,6 +1275,7 @@ final class PasteboardManager: ObservableObject {
         }
 
         if let rtfData = pb.data(forType: .rtf),
+           rtfData.count <= Self.maxTextBytes,
            let attr = try? NSAttributedString(data: rtfData, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil) {
             let plain = attr.string
             if !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -896,6 +1284,7 @@ final class PasteboardManager: ObservableObject {
         }
 
         if let rtfdData = pb.data(forType: .rtfd),
+           rtfdData.count <= Self.maxTextBytes,
            let attr = try? NSAttributedString(data: rtfdData, options: [.documentType: NSAttributedString.DocumentType.rtfd], documentAttributes: nil) {
             let plain = attr.string
             if !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -913,45 +1302,43 @@ final class PasteboardManager: ObservableObject {
         return nil
     }
 
-    private func decodeImage(fromData data: Data) -> NSImage? {
-        if let img = NSImage(data: data), img.size.width > 1 && img.size.height > 1 {
-            return img
-        }
-        if let src = CGImageSourceCreateWithData(data as CFData, nil),
-           let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
-            let img = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
-            if img.size.width > 1 && img.size.height > 1 {
-                return img
-            }
-        }
-        return nil
-    }
+    private static let orderedImagePasteboardTypes: [(NSPasteboard.PasteboardType, String)] = [
+        (.png, "png"),
+        (jpegPasteboardType, "jpg"),
+        (NSPasteboard.PasteboardType("public.heic"), "heic"),
+        (NSPasteboard.PasteboardType("public.heif"), "heif"),
+        (NSPasteboard.PasteboardType("org.webp.webp"), "webp"),
+        (NSPasteboard.PasteboardType("com.compuserve.gif"), "gif"),
+        (.tiff, "tiff"),
+        (NSPasteboard.PasteboardType("com.microsoft.bmp"), "bmp")
+    ]
 
-    private func extractImage(from pb: NSPasteboard) -> (image: NSImage, pngData: Data?)? {
-        let imageTypes: [NSPasteboard.PasteboardType] = [
-            .png,
-            NSPasteboard.PasteboardType("public.jpeg"),
-            NSPasteboard.PasteboardType("public.heic"),
-            NSPasteboard.PasteboardType("public.heif"),
-            NSPasteboard.PasteboardType("org.webp.webp"),
-            NSPasteboard.PasteboardType("com.compuserve.gif"),
-            .tiff,
-            NSPasteboard.PasteboardType("com.microsoft.bmp")
-        ]
+    private static let knownImagePasteboardTypes: Set<NSPasteboard.PasteboardType> = Set(
+        orderedImagePasteboardTypes.map(\.0) + [NSPasteboard.PasteboardType("public.image")]
+    )
 
-        for type in imageTypes {
-            if let data = pb.data(forType: type), let img = decodeImage(fromData: data) {
-                let png = (type == .png) ? data : extractPNGData(from: img, pasteboard: pb)
-                return (img, png)
+    private func extractImage(from pb: NSPasteboard) -> ImageExtractionResult {
+        let availableTypes = Set(pb.types ?? [])
+        for (type, ext) in Self.orderedImagePasteboardTypes where availableTypes.contains(type) {
+            if let data = pb.data(forType: type), !data.isEmpty {
+                let result = prepareBoundedImagePayload(rawData: data, preferredExt: ext)
+                switch result {
+                case .captured, .oversized:
+                    return result
+                case .none:
+                    continue
+                }
             }
         }
 
-        if let img = NSImage(pasteboard: pb), img.size.width > 1 && img.size.height > 1 {
-            let png = extractPNGData(from: img, pasteboard: pb)
-            return (img, png)
+        guard !availableTypes.isDisjoint(with: Self.knownImagePasteboardTypes),
+              let img = NSImage(pasteboard: pb),
+              let cgImg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let pngData = encodeCGImage(cgImg, to: .png) else {
+            return .none
         }
 
-        return nil
+        return prepareBoundedImagePayload(rawData: pngData, preferredExt: "png")
     }
 
     private func isProbablyImageOnlyCopy(pb: NSPasteboard, text: String) -> Bool {
@@ -1012,40 +1399,47 @@ final class PasteboardManager: ObservableObject {
     }
 
     private func saveCapturedImage(
-        _ img: NSImage,
-        precomputedPng: Data? = nil,
-        pasteboard pb: NSPasteboard,
+        _ payload: ImagePayload,
         sourceName: String,
         customTitle: String? = nil
     ) {
-        let pngData = precomputedPng ?? extractPNGData(from: img, pasteboard: pb)
-        let w = Int(img.size.width)
-        let h = Int(img.size.height)
-        let title = customTitle.map { "\($0) (\(w)×\(h) px)" } ?? "Imagem (\(w)×\(h) px)"
-        let colors = Self.extractDominantColors(from: img, maxColors: 4)
+        let entryId = UUID()
+        let fileName = "\(entryId.uuidString).\(payload.ext)"
+        let fileURL = imagesDirURL.appendingPathComponent(fileName)
+        let dataToWrite = payload.data
+
+        persistenceQueue.async {
+            try? dataToWrite.write(to: fileURL, options: .atomic)
+        }
+
+        let title = customTitle.map { "\($0) (\(payload.width)×\(payload.height) px)" } ?? "Imagem (\(payload.width)×\(payload.height) px)"
         let entry = ClipEntry(
+            id: entryId,
             title: title,
             text: nil,
-            image: img,
-            pngData: pngData,
+            imageFileName: fileName,
+            imageWidth: payload.width,
+            imageHeight: payload.height,
+            thumbnail: payload.thumbnail,
             contentType: .image,
             sourceApp: sourceName,
             timestamp: .now,
-            dominantColors: colors.isEmpty ? nil : colors
+            dominantColors: nil
         )
         items.insert(entry, at: 0)
         trimAndSave()
 
-        if let ocrSourceData = pngData ?? img.tiffRepresentation {
-            let targetId = entry.id
-            Task.detached(priority: .userInitiated) {
-                let ocr = await Self.performVisionOCR(onImageData: ocrSourceData)
-                if let ocr = ocr, !ocr.isEmpty {
-                    await MainActor.run {
-                        if let idx = self.items.firstIndex(where: { $0.id == targetId }) {
-                            self.items[idx].ocrText = ocr
-                            self.saveHistory()
-                        }
+        if isOCREnabled {
+            let targetId = entryId
+            let ocrData = payload.data
+            DispatchQueue.global(qos: .background).async { [weak self] in
+                guard let ocr = Self.performVisionOCR(onImageData: ocrData), !ocr.isEmpty else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self = self,
+                              let idx = self.items.firstIndex(where: { $0.id == targetId }) else { return }
+                        self.items[idx].ocrText = ocr
+                        self.scheduleSaveHistory()
                     }
                 }
             }
@@ -1054,7 +1448,7 @@ final class PasteboardManager: ObservableObject {
 
     private func upsertTextItem(_ rawText: String, sourceApp: String) {
         let trimmed = rawText.trimmingCharacters(in: .newlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, rawText.utf8.count <= Self.maxTextBytes else { return }
 
         if let existingIdx = items.firstIndex(where: { $0.text == rawText }) {
             var existing = items.remove(at: existingIdx)
@@ -1075,55 +1469,34 @@ final class PasteboardManager: ObservableObject {
         trimAndSave()
     }
 
-    private func extractPNGData(from image: NSImage, pasteboard: NSPasteboard) -> Data? {
-        if let directPng = pasteboard.data(forType: .png) {
-            return directPng
-        }
-        if let tiff = image.tiffRepresentation,
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            return png
-        }
-        let targetSize = image.size
-        guard targetSize.width > 0, targetSize.height > 0,
-              let bitmap = NSBitmapImageRep(
-                bitmapDataPlanes: nil,
-                pixelsWide: Int(targetSize.width),
-                pixelsHigh: Int(targetSize.height),
-                bitsPerSample: 8,
-                samplesPerPixel: 4,
-                hasAlpha: true,
-                isPlanar: false,
-                colorSpaceName: .deviceRGB,
-                bytesPerRow: 0,
-                bitsPerPixel: 0
-              ) else {
-            return nil
-        }
-        NSGraphicsContext.saveGraphicsState()
-        if let ctx = NSGraphicsContext(bitmapImageRep: bitmap) {
-            NSGraphicsContext.current = ctx
-            image.draw(in: NSRect(origin: .zero, size: targetSize))
-            ctx.flushGraphics()
-        }
-        NSGraphicsContext.restoreGraphicsState()
-        return bitmap.representation(using: .png, properties: [:])
-    }
-
     func copyToPasteboard(_ entry: ClipEntry, showNotification: Bool = true) {
         let pb = NSPasteboard.general
-        pb.clearContents()
 
-        if entry.contentType == .image, let img = entry.image {
-            if let png = entry.pngData {
-                pb.setData(png, forType: .png)
+        if entry.contentType == .image, let fileName = entry.imageFileName {
+            let fileURL = imagesDirURL.appendingPathComponent(fileName)
+            persistenceQueue.sync {}
+            guard let imageData = try? Data(contentsOf: fileURL), !imageData.isEmpty else {
+                return
             }
-            if let tiff = img.tiffRepresentation {
-                pb.setData(tiff, forType: .tiff)
+            let isJPEG = fileName.lowercased().hasSuffix(".jpg") || fileName.lowercased().hasSuffix(".jpeg")
+            let provider = LazyImagePasteboardProvider(imageData: imageData, isJPEG: isJPEG) { [weak self] finished in
+                guard let self = self else { return }
+                if self.activePasteboardProvider === finished {
+                    self.activePasteboardProvider = nil
+                }
             }
-            pb.writeObjects([img])
+            let pbItem = NSPasteboardItem()
+            let providedTypes: [NSPasteboard.PasteboardType] = isJPEG ? [jpegPasteboardType, .png, .tiff] : [.png, .tiff]
+            pbItem.setDataProvider(provider, forTypes: providedTypes)
+            pb.clearContents()
+            activePasteboardProvider = provider
+            pb.writeObjects([pbItem])
         } else if let text = entry.text {
+            pb.clearContents()
+            activePasteboardProvider = nil
             pb.setString(text, forType: .string)
+        } else {
+            return
         }
 
         let currentCount = pb.changeCount
@@ -1226,9 +1599,10 @@ final class PasteboardManager: ObservableObject {
 
         cmdDown.post(tap: .cghidEventTap)
         vDown.post(tap: .cghidEventTap)
-        usleep(10_000)
-        vUp.post(tap: .cghidEventTap)
-        cmdUp.post(tap: .cghidEventTap)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
+            vUp.post(tap: .cghidEventTap)
+            cmdUp.post(tap: .cghidEventTap)
+        }
     }
 
     func togglePin(_ id: UUID) {
@@ -1237,59 +1611,68 @@ final class PasteboardManager: ObservableObject {
 
         // Se for um item fixado de amostra inicial e o usuário desafixar, dispensa-o definitivamente
         if (entry.isSample || isStarterSampleItem(entry)) && entry.isPinned {
+            let removedFile = entry.imageFileName
             items.remove(at: idx)
-            if !hasActiveSampleItems {
+            if let removedFile = removedFile {
+                deleteImageFiles([removedFile])
+            }
+            if !currentHasActiveSampleItems() {
                 UserDefaults.standard.set(true, forKey: "macclip_samples_dismissed")
             }
             showBanner("Amostra inicial dispensada")
-            saveHistory()
+            scheduleSaveHistory()
             return
         }
 
         items[idx].isPinned.toggle()
         let pinned = items[idx].isPinned
         showBanner(pinned ? "📌 Fixado no topo" : "Desafixado")
-        saveHistory()
+        scheduleSaveHistory()
     }
 
     func deleteItem(_ id: UUID) {
+        let removedFiles = items.filter { $0.id == id }.compactMap(\.imageFileName)
         items.removeAll { $0.id == id }
-        if !hasActiveSampleItems {
+        deleteImageFiles(removedFiles)
+        if !currentHasActiveSampleItems() {
             UserDefaults.standard.set(true, forKey: "macclip_samples_dismissed")
         }
-        saveHistory()
-        AppDelegate.shared?.updateMenuBarCount(items.count)
+        scheduleSaveHistory()
     }
 
     func dismissAllSampleItems() {
+        let removedFiles = items.filter { $0.isSample || isStarterSampleItem($0) }.compactMap(\.imageFileName)
         items.removeAll { $0.isSample || isStarterSampleItem($0) }
+        deleteImageFiles(removedFiles)
         UserDefaults.standard.set(true, forKey: "macclip_samples_dismissed")
         showBanner("✓ Amostras iniciais dispensadas")
-        saveHistory()
-        AppDelegate.shared?.updateMenuBarCount(items.count)
+        scheduleSaveHistory()
     }
 
     func clearUnpinned() {
         let countBefore = items.count
+        let removedFiles = items.filter { !$0.isPinned }.compactMap(\.imageFileName)
         items.removeAll { !$0.isPinned }
+        deleteImageFiles(removedFiles)
         let removed = countBefore - items.count
         if items.isEmpty {
             showBanner("✓ Histórico limpo (0 itens)")
         } else {
             showBanner("✓ \(removed) itens removidos (\(items.count) fixados)")
         }
-        saveHistory()
-        AppDelegate.shared?.updateMenuBarCount(items.count)
+        scheduleSaveHistory()
     }
 
     func clearAll() {
+        let removedFiles = items.compactMap(\.imageFileName)
         items.removeAll()
+        deleteImageFiles(removedFiles)
         showBanner("✓ Histórico limpo (0 itens)")
-        saveHistory()
-        AppDelegate.shared?.updateMenuBarCount(0)
+        scheduleSaveHistory()
     }
 
     func showBanner(_ message: String) {
+        guard isPanelVisible else { return }
         statusBanner = message
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             if self?.statusBanner == message {
@@ -1301,22 +1684,23 @@ final class PasteboardManager: ObservableObject {
     private func trimAndSave() {
         if items.count > 120 {
             let pinned = items.filter { $0.isPinned }
-            let unpinned = items.filter { !$0.isPinned }.prefix(100)
-            items = pinned + unpinned
+            let maxUnpinned = max(0, 120 - pinned.count)
+            let allUnpinned = items.filter { !$0.isPinned }
+            let keptUnpinned = Array(allUnpinned.prefix(maxUnpinned))
+            let evictedFiles = allUnpinned.dropFirst(maxUnpinned).compactMap(\.imageFileName)
+            items = pinned + keptUnpinned
+            deleteImageFiles(evictedFiles)
         }
-        saveHistory()
-        AppDelegate.shared?.updateMenuBarCount(items.count)
+        scheduleSaveHistory()
     }
 
-    private func saveHistory() {
-        AppDelegate.shared?.updateMenuBarCount(items.count)
-        let persisted: [PersistedClipEntry] = items.prefix(120).map { entry in
-            let b64 = entry.pngData?.base64EncodedString()
-            return PersistedClipEntry(
+    private func makePersistedSnapshot() -> [PersistedClipEntry] {
+        items.prefix(120).map { entry in
+            PersistedClipEntry(
                 id: entry.id,
                 title: entry.title,
                 text: entry.text,
-                pngBase64: b64,
+                pngBase64: nil,
                 contentType: entry.contentType,
                 sourceApp: entry.sourceApp,
                 timestamp: entry.timestamp,
@@ -1324,11 +1708,47 @@ final class PasteboardManager: ObservableObject {
                 copyCount: entry.copyCount,
                 isSample: entry.isSample || isStarterSampleItem(entry),
                 ocrText: entry.ocrText,
-                dominantColors: entry.dominantColors
+                dominantColors: entry.dominantColors,
+                imageFileName: entry.imageFileName,
+                imageWidth: entry.imageWidth,
+                imageHeight: entry.imageHeight
             )
         }
-        if let data = try? JSONEncoder().encode(persisted) {
-            try? data.write(to: storageURL, options: .atomic)
+    }
+
+    private func scheduleSaveHistory(immediate: Bool = false) {
+        saveWorkItem?.cancel()
+        let snapshot = makePersistedSnapshot()
+        let url = storageURL
+        let work = DispatchWorkItem {
+            writePersistedSnapshot(snapshot, to: url)
+        }
+        saveWorkItem = work
+        if immediate {
+            persistenceQueue.async(execute: work)
+        } else {
+            persistenceQueue.asyncAfter(deadline: .now() + 0.5, execute: work)
+        }
+    }
+
+    func flushPendingSave() {
+        saveWorkItem?.cancel()
+        saveWorkItem = nil
+        let snapshot = makePersistedSnapshot()
+        let url = storageURL
+        persistenceQueue.sync {
+            writePersistedSnapshot(snapshot, to: url)
+        }
+    }
+
+    private func deleteImageFiles(_ fileNames: [String]) {
+        guard !fileNames.isEmpty else { return }
+        let dirURL = imagesDirURL
+        persistenceQueue.async {
+            let fm = FileManager.default
+            for name in fileNames {
+                try? fm.removeItem(at: dirURL.appendingPathComponent(name))
+            }
         }
     }
 
@@ -1337,13 +1757,35 @@ final class PasteboardManager: ObservableObject {
               let decoded = try? JSONDecoder().decode([PersistedClipEntry].self, from: data) else {
             return
         }
+        var didMigrate = false
         self.items = decoded.map { p in
-            var nsImg: NSImage? = nil
-            var rawData: Data? = nil
-            if let b64 = p.pngBase64, let d = Data(base64Encoded: b64) {
-                rawData = d
-                nsImg = NSImage(data: d)
+            var imageFileName = p.imageFileName
+            var imageWidth = p.imageWidth
+            var imageHeight = p.imageHeight
+            var thumbnail: NSImage? = nil
+
+            if imageFileName == nil, let b64 = p.pngBase64, let raw = Data(base64Encoded: b64) {
+                let ext = raw.starts(with: [0xFF, 0xD8]) ? "jpg" : "png"
+                let fileName = "\(p.id.uuidString).\(ext)"
+                let destURL = imagesDirURL.appendingPathComponent(fileName)
+                if (try? raw.write(to: destURL, options: .atomic)) != nil {
+                    imageFileName = fileName
+                    didMigrate = true
+                }
+                if let info = makeThumbnailAndDimensions(from: raw, maxPixelSize: 84) {
+                    thumbnail = info.thumbnail
+                    imageWidth = info.width
+                    imageHeight = info.height
+                }
+            } else if let fileName = imageFileName {
+                let fileURL = imagesDirURL.appendingPathComponent(fileName)
+                if let info = makeThumbnailAndDimensions(from: fileURL, maxPixelSize: 84) {
+                    thumbnail = info.thumbnail
+                    if imageWidth == nil { imageWidth = info.width }
+                    if imageHeight == nil { imageHeight = info.height }
+                }
             }
+
             let isSampleItem = (p.isSample ?? false) ||
                 (p.sourceApp == "MacClip" && p.title.contains("Bem-vindo ao MacClip")) ||
                 (p.sourceApp == "MacClip Preview" && p.title.contains("Imagem Demo MacClip")) ||
@@ -1354,8 +1796,10 @@ final class PasteboardManager: ObservableObject {
                 id: p.id,
                 title: p.title,
                 text: p.text,
-                image: nsImg,
-                pngData: rawData,
+                imageFileName: imageFileName,
+                imageWidth: imageWidth,
+                imageHeight: imageHeight,
+                thumbnail: thumbnail,
                 contentType: p.contentType,
                 sourceApp: p.sourceApp,
                 timestamp: p.timestamp,
@@ -1366,12 +1810,28 @@ final class PasteboardManager: ObservableObject {
                 dominantColors: p.dominantColors
             )
         }
+
+        if didMigrate {
+            scheduleSaveHistory(immediate: true)
+        }
     }
 
     private func seedStarterItems() {
         UserDefaults.standard.set(true, forKey: "macclip_starter_seeded_v1")
+        let sampleEntryId = UUID()
+        let sampleFileName = "\(sampleEntryId.uuidString).png"
         let sampleImg = Self.createSampleBadgeImage()
-        let samplePng = sampleImg.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }
+        var sampleThumb: NSImage? = nil
+        var savedFileName: String? = nil
+
+        if let cgImg = sampleImg.cgImage(forProposedRect: nil, context: nil, hints: nil),
+           let samplePng = encodeCGImage(cgImg, to: .png) {
+            let destURL = imagesDirURL.appendingPathComponent(sampleFileName)
+            if (try? samplePng.write(to: destURL, options: .atomic)) != nil {
+                savedFileName = sampleFileName
+            }
+            sampleThumb = makeThumbnailAndDimensions(from: samplePng, maxPixelSize: 84)?.thumbnail
+        }
 
         items = [
             ClipEntry(
@@ -1384,10 +1844,13 @@ final class PasteboardManager: ObservableObject {
                 isSample: true
             ),
             ClipEntry(
+                id: sampleEntryId,
                 title: "Imagem Demo MacClip (Clique para colar a imagem direto no cursor)",
                 text: nil,
-                image: sampleImg,
-                pngData: samplePng,
+                imageFileName: savedFileName,
+                imageWidth: 320,
+                imageHeight: 140,
+                thumbnail: sampleThumb,
                 contentType: .image,
                 sourceApp: "MacClip Preview",
                 timestamp: Date().addingTimeInterval(-30),
@@ -1413,7 +1876,7 @@ final class PasteboardManager: ObservableObject {
                 isSample: true
             )
         ]
-        saveHistory()
+        scheduleSaveHistory(immediate: true)
     }
 
     private static func createSampleBadgeImage() -> NSImage {
@@ -1714,174 +2177,19 @@ struct CompactPopupView: View {
             ScrollView {
                 LazyVStack(spacing: 4) {
                     ForEach(manager.filteredItems) { item in
-                        itemRowView(item: item)
+                        ClipItemRowView(
+                            item: item,
+                            isInserted: manager.lastInsertedId == item.id,
+                            isSampleItem: item.isSample || manager.isStarterSampleItem(item),
+                            onPaste: { manager.pasteDirectlyAtCursor(item) },
+                            onTogglePin: { manager.togglePin(item.id) },
+                            onDelete: { manager.deleteItem(item.id) }
+                        )
                     }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
             }
-        }
-    }
-
-    private func itemRowView(item: ClipEntry) -> some View {
-        let isHovered = manager.hoveredId == item.id
-        let isInserted = manager.lastInsertedId == item.id
-        let rowBg = isInserted
-            ? Color.green.opacity(0.18)
-            : (isHovered ? Color.white.opacity(0.10) : Color.white.opacity(0.03))
-        let rowBorder = isInserted
-            ? Color.green.opacity(0.5)
-            : (isHovered ? Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.45) : Color.clear)
-
-        return HStack(spacing: 9) {
-            Button {
-                manager.pasteDirectlyAtCursor(item)
-            } label: {
-                HStack(spacing: 9) {
-                    itemThumbnailView(item: item)
-                    itemTextInfoView(item: item)
-                    Spacer(minLength: 4)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            itemActionsView(item: item, isHovered: isHovered, isInserted: isInserted)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(RoundedRectangle(cornerRadius: 8).fill(rowBg))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(rowBorder, lineWidth: 1))
-        .contentShape(Rectangle())
-        .onTapGesture {
-            manager.pasteDirectlyAtCursor(item)
-        }
-        .onHover { hovering in
-            if hovering {
-                manager.hoveredId = item.id
-            } else if manager.hoveredId == item.id {
-                manager.hoveredId = nil
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func itemThumbnailView(item: ClipEntry) -> some View {
-        if item.contentType == .image, let nsImg = item.image {
-            Image(nsImage: nsImg)
-                .resizable()
-                .scaledToFill()
-                .frame(width: 42, height: 32)
-                .clipShape(RoundedRectangle(cornerRadius: 5))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5)
-                        .stroke(Color.white.opacity(0.2), lineWidth: 1)
-                )
-        } else if item.contentType == .color, let hex = item.text {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(Color(nsColor: NSColor(hexString: hex) ?? .systemBlue))
-                .frame(width: 28, height: 28)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.white.opacity(0.25), lineWidth: 1)
-                )
-        } else {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(Color.white.opacity(0.07))
-                    .frame(width: 28, height: 28)
-                Image(systemName: iconName(for: item.contentType))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(iconColor(for: item.contentType))
-            }
-        }
-    }
-
-    private func itemTextInfoView(item: ClipEntry) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                if item.isPinned {
-                    Image(systemName: "pin.fill")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.orange)
-                }
-                if item.isSample || manager.isStarterSampleItem(item) {
-                    Text("Amostra")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(Color.blue.opacity(0.22))
-                        .foregroundStyle(Color(red: 0.45, green: 0.8, blue: 1.0))
-                        .clipShape(RoundedRectangle(cornerRadius: 3))
-                }
-                Text(item.title)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-            }
-
-            HStack(spacing: 5) {
-                Text(item.sourceApp)
-                Text("·")
-                if item.contentType == .image, let img = item.image {
-                    Text("Imagem \(Int(img.size.width))×\(Int(img.size.height))")
-                } else if let text = item.text {
-                    Text("\(text.count) carac.")
-                }
-            }
-            .font(.system(size: 10))
-            .foregroundStyle(Color(white: 0.55))
-            .lineLimit(1)
-        }
-    }
-
-    private func itemActionsView(item: ClipEntry, isHovered: Bool, isInserted: Bool) -> some View {
-        let badgeBg = isInserted
-            ? Color.green.opacity(0.85)
-            : (isHovered ? Color(red: 0.05, green: 0.65, blue: 0.45) : Color.white.opacity(0.09))
-
-        return HStack(spacing: 4) {
-            if isHovered {
-                Button {
-                    manager.togglePin(item.id)
-                } label: {
-                    Image(systemName: item.isPinned ? "pin.slash.fill" : "pin")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(item.isPinned ? .orange : Color(white: 0.75))
-                        .frame(width: 22, height: 22)
-                        .background(Color.white.opacity(0.08))
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-                }
-                .buttonStyle(.plain)
-                .help((item.isSample || manager.isStarterSampleItem(item)) && item.isPinned ? "Dispensar amostra inicial" : (item.isPinned ? "Desafixar" : "Fixar no topo"))
-
-                Button {
-                    manager.deleteItem(item.id)
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Color(red: 0.95, green: 0.45, blue: 0.45))
-                        .frame(width: 22, height: 22)
-                        .background(Color.white.opacity(0.08))
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-                }
-                .buttonStyle(.plain)
-                .help("Remover item")
-            }
-
-            Button {
-                manager.pasteDirectlyAtCursor(item)
-            } label: {
-                Text(isInserted ? "Inserido ✓" : "Inserir")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(badgeBg)
-                    .foregroundStyle(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 5))
-            }
-            .buttonStyle(.plain)
-            .help("Inserir diretamente no cursor ativo")
         }
     }
 
@@ -1969,6 +2277,163 @@ struct CompactPopupView: View {
         .padding(.vertical, 7)
         .background(Color(red: 0.04, green: 0.06, blue: 0.11))
     }
+}
+
+private struct ClipItemRowView: View {
+    let item: ClipEntry
+    let isInserted: Bool
+    let isSampleItem: Bool
+    let onPaste: () -> Void
+    let onTogglePin: () -> Void
+    let onDelete: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        let rowBg = isInserted
+            ? Color.green.opacity(0.18)
+            : (isHovered ? Color.white.opacity(0.10) : Color.white.opacity(0.03))
+        let rowBorder = isInserted
+            ? Color.green.opacity(0.5)
+            : (isHovered ? Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.45) : Color.clear)
+
+        HStack(spacing: 9) {
+            Button(action: onPaste) {
+                HStack(spacing: 9) {
+                    thumbnailView
+                    textInfoView
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            actionsView
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 8).fill(rowBg))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(rowBorder, lineWidth: 1))
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onPaste)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+
+    @ViewBuilder
+    private var thumbnailView: some View {
+        if item.contentType == .image, let thumb = item.thumbnail {
+            Image(nsImage: thumb)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 42, height: 32)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(Color.white.opacity(0.2), lineWidth: 1)
+                )
+        } else if item.contentType == .color, let hex = item.text {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color(nsColor: NSColor(hexString: hex) ?? .systemBlue))
+                .frame(width: 28, height: 28)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.white.opacity(0.25), lineWidth: 1)
+                )
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.white.opacity(0.07))
+                    .frame(width: 28, height: 28)
+                Image(systemName: iconName(for: item.contentType))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(iconColor(for: item.contentType))
+            }
+        }
+    }
+
+    private var textInfoView: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                if item.isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.orange)
+                }
+                if isSampleItem {
+                    Text("Amostra")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.blue.opacity(0.22))
+                        .foregroundStyle(Color(red: 0.45, green: 0.8, blue: 1.0))
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
+                Text(item.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+
+            HStack(spacing: 5) {
+                Text(item.sourceApp)
+                Text("·")
+                if item.contentType == .image, let w = item.imageWidth, let h = item.imageHeight {
+                    Text("Imagem \(w)×\(h)")
+                } else if let text = item.text {
+                    Text("\(text.count) carac.")
+                }
+            }
+            .font(.system(size: 10))
+            .foregroundStyle(Color(white: 0.55))
+            .lineLimit(1)
+        }
+    }
+
+    private var actionsView: some View {
+        let badgeBg = isInserted
+            ? Color.green.opacity(0.85)
+            : (isHovered ? Color(red: 0.05, green: 0.65, blue: 0.45) : Color.white.opacity(0.09))
+
+        return HStack(spacing: 4) {
+            if isHovered {
+                Button(action: onTogglePin) {
+                    Image(systemName: item.isPinned ? "pin.slash.fill" : "pin")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(item.isPinned ? .orange : Color(white: 0.75))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .help(isSampleItem && item.isPinned ? "Dispensar amostra inicial" : (item.isPinned ? "Desafixar" : "Fixar no topo"))
+
+                Button(action: onDelete) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color(red: 0.95, green: 0.45, blue: 0.45))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .help("Remover item")
+            }
+
+            Button(action: onPaste) {
+                Text(isInserted ? "Inserido ✓" : "Inserir")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(badgeBg)
+                    .foregroundStyle(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+            }
+            .buttonStyle(.plain)
+            .help("Inserir diretamente no cursor ativo")
+        }
+    }
 
     private func iconName(for type: ClipContentType) -> String {
         switch type {
@@ -2021,7 +2486,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static weak var shared: AppDelegate?
 
     private var statusItem: NSStatusItem!
-    private var popupPanel: FloatingClipPanel!
+    private var popupPanel: FloatingClipPanel?
     private var hotKeyRefOptionV: EventHotKeyRef?
     private var hotKeyRefCmdShiftV: EventHotKeyRef?
     private var hasPositionedInitially = false
@@ -2045,15 +2510,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
 
         setupStatusBarItem()
-        setupFloatingPanel()
+        let manager = PasteboardManager.shared
+        updateMenuBarCount(manager.items.count)
         setupGlobalHotKeys()
         setupLaunchAtLogin()
 
-        // Abre o pop-up na inicialização caso não tenha sido disparado em background pelo sistema no boot
+        // Abre o pop-up na inicialização caso não tenha sido disparado em background nem configurado como minimizado
         let isBackground = CommandLine.arguments.contains("--background")
-        if !isBackground {
+        if !isBackground && !manager.startMinimized {
             showPopupPanel(nearStatusItem: true)
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        PasteboardManager.shared.flushPendingSave()
     }
 
     @objc func toggleMacClipFromService(_ pboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
@@ -2067,43 +2537,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     try SMAppService.mainApp.register()
                 }
             } catch {
-                // Fallback to LaunchAgent plist
+                // Keep app running even if SMAppService registration fails in unsigned/dev builds
             }
-        }
-        setupLaunchAgentFile()
-    }
-
-    private func setupLaunchAgentFile() {
-        let fm = FileManager.default
-        let launchAgentsDir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents")
-        let plistURL = launchAgentsDir.appendingPathComponent("com.macclip.clipboard.plist")
-
-        let execPath = "/Applications/MacClip.app/Contents/MacOS/MacClip"
-        guard fm.fileExists(atPath: execPath) else { return }
-
-        let plistContent = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-            <key>Label</key>
-            <string>com.macclip.clipboard</string>
-            <key>ProgramArguments</key>
-            <array>
-                <string>\(execPath)</string>
-                <string>--background</string>
-            </array>
-            <key>RunAtLoad</key>
-            <true/>
-            <key>ProcessType</key>
-            <string>Interactive</string>
-        </dict>
-        </plist>
-        """
-
-        try? fm.createDirectory(at: launchAgentsDir, withIntermediateDirectories: true)
-        if (try? String(contentsOf: plistURL, encoding: .utf8)) != plistContent {
-            try? plistContent.write(to: plistURL, atomically: true, encoding: .utf8)
         }
     }
 
@@ -2128,9 +2563,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func updateMenuBarCount(_ count: Int) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, let button = self.statusItem?.button else { return }
-            button.title = " \(count)"
+        guard let button = statusItem?.button else { return }
+        let newTitle = " \(count)"
+        if button.title != newTitle {
+            button.title = newTitle
         }
     }
 
@@ -2146,11 +2582,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let keepOpenItem = NSMenuItem(title: "Manter Pop-up Aberto na Tela (Fixo)", action: #selector(toggleKeepOpenFromMenu), keyEquivalent: "")
             keepOpenItem.state = PasteboardManager.shared.keepPopupOpenAfterPaste ? .on : .off
             menu.addItem(keepOpenItem)
+            let ocrItem = NSMenuItem(title: "OCR em Imagens (Busca por Texto)", action: #selector(toggleOCRFromMenu), keyEquivalent: "")
+            ocrItem.state = PasteboardManager.shared.isOCREnabled ? .on : .off
+            menu.addItem(ocrItem)
             menu.addItem(NSMenuItem.separator())
             menu.addItem(NSMenuItem(title: "Ativar Permissão Auto-Colar...", action: #selector(openAccessibilitySettings), keyEquivalent: ""))
             menu.addItem(NSMenuItem(title: "Limpar Itens Não Fixados", action: #selector(clearUnpinnedFromMenu), keyEquivalent: ""))
             menu.addItem(NSMenuItem(title: "Limpar Todo o Histórico", action: #selector(clearAllFromMenu), keyEquivalent: ""))
-            if PasteboardManager.shared.hasActiveSampleItems {
+            if PasteboardManager.shared.currentHasActiveSampleItems() {
                 menu.addItem(NSMenuItem(title: "Dispensar Amostras Iniciais", action: #selector(dismissSamplesFromMenu), keyEquivalent: ""))
             }
             menu.addItem(NSMenuItem.separator())
@@ -2170,6 +2609,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleKeepOpenFromMenu() {
         PasteboardManager.shared.keepPopupOpenAfterPaste.toggle()
+    }
+
+    @objc private func toggleOCRFromMenu() {
+        PasteboardManager.shared.isOCREnabled.toggle()
     }
 
     @objc private func togglePopupFromMenu() {
@@ -2196,12 +2639,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApplication.shared.terminate(nil)
     }
 
-    private func setupFloatingPanel() {
+    @discardableResult
+    private func ensureFloatingPanelLoaded() -> FloatingClipPanel {
+        if let existing = popupPanel {
+            return existing
+        }
         let panelRect = NSRect(x: 0, y: 0, width: 400, height: 510)
-        popupPanel = FloatingClipPanel(contentRect: panelRect)
+        let panel = FloatingClipPanel(contentRect: panelRect)
+        panel.level = PasteboardManager.shared.alwaysOnTop ? .floating : .normal
         let rootView = CompactPopupView(manager: PasteboardManager.shared)
-        popupPanel.contentView = NSHostingView(rootView: rootView)
-        updateMenuBarCount(PasteboardManager.shared.items.count)
+        panel.contentView = NSHostingView(rootView: rootView)
+        popupPanel = panel
+        return panel
     }
 
     func updatePanelLevel(alwaysOnTop: Bool) {
@@ -2209,7 +2658,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func togglePopupPanel() {
-        if popupPanel.isVisible {
+        if popupPanel?.isVisible == true {
             hidePopupPanel()
         } else {
             showPopupPanel(nearStatusItem: true)
@@ -2217,35 +2666,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func showPopupPanel(nearStatusItem: Bool) {
-        if let front = NSWorkspace.shared.frontmostApplication,
-           PasteboardManager.shared.isValidTargetApp(front) {
-            PasteboardManager.shared.updateLastActiveApp(front)
-        }
-        PasteboardManager.shared.checkPasteboard()
-        PasteboardManager.shared.isAccessibilityGranted = AXIsProcessTrusted()
+        let panel = ensureFloatingPanelLoaded()
+        PasteboardManager.shared.setPanelVisible(true)
 
         if !hasPositionedInitially || nearStatusItem {
             if let buttonWindow = statusItem.button?.window {
                 let buttonFrame = buttonWindow.frame
-                let x = max(16, min(buttonFrame.midX - popupPanel.frame.width / 2, (NSScreen.main?.visibleFrame.maxX ?? 1200) - popupPanel.frame.width - 16))
-                let y = buttonFrame.minY - popupPanel.frame.height - 6
-                popupPanel.setFrameOrigin(NSPoint(x: x, y: y))
+                let x = max(16, min(buttonFrame.midX - panel.frame.width / 2, (NSScreen.main?.visibleFrame.maxX ?? 1200) - panel.frame.width - 16))
+                let y = buttonFrame.minY - panel.frame.height - 6
+                panel.setFrameOrigin(NSPoint(x: x, y: y))
                 hasPositionedInitially = true
             } else if let screen = NSScreen.main {
                 let visible = screen.visibleFrame
-                let x = visible.maxX - popupPanel.frame.width - 24
-                let y = visible.maxY - popupPanel.frame.height - 16
-                popupPanel.setFrameOrigin(NSPoint(x: x, y: y))
+                let x = visible.maxX - panel.frame.width - 24
+                let y = visible.maxY - panel.frame.height - 16
+                panel.setFrameOrigin(NSPoint(x: x, y: y))
                 hasPositionedInitially = true
             }
         }
-        popupPanel.orderFrontRegardless()
-        startOutsideClickMonitoring()
+        panel.orderFrontRegardless()
+        syncOutsideClickMonitoring()
     }
 
     func hidePopupPanel() {
         stopOutsideClickMonitoring()
-        popupPanel.orderOut(nil)
+        PasteboardManager.shared.setPanelVisible(false)
+        popupPanel?.orderOut(nil)
+    }
+
+    func syncOutsideClickMonitoring() {
+        if popupPanel?.isVisible == true && !PasteboardManager.shared.keepPopupOpenAfterPaste {
+            startOutsideClickMonitoring()
+        } else {
+            stopOutsideClickMonitoring()
+        }
     }
 
     func startOutsideClickMonitoring() {
@@ -2254,9 +2708,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         outsideClickGlobalMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
-            guard let self = self, self.popupPanel.isVisible else { return }
+            guard let self = self, let panel = self.popupPanel, panel.isVisible else { return }
             let mouseLoc = NSEvent.mouseLocation
-            if self.popupPanel.frame.contains(mouseLoc) {
+            if panel.frame.contains(mouseLoc) {
                 return
             }
             if !PasteboardManager.shared.keepPopupOpenAfterPaste {
@@ -2269,12 +2723,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         outsideClickLocalMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] event in
-            guard let self = self, self.popupPanel.isVisible else { return event }
-            if event.window === self.popupPanel {
+            guard let self = self, let panel = self.popupPanel, panel.isVisible else { return event }
+            if event.window === panel {
                 return event
             }
             let mouseLoc = NSEvent.mouseLocation
-            if self.popupPanel.frame.contains(mouseLoc) {
+            if panel.frame.contains(mouseLoc) {
                 return event
             }
             if let btn = self.statusItem?.button, let win = btn.window {
@@ -2303,8 +2757,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func resignPanelKeyFocus() {
-        popupPanel.makeFirstResponder(nil)
-        popupPanel.resignKey()
+        popupPanel?.makeFirstResponder(nil)
+        popupPanel?.resignKey()
     }
 
     private func setupGlobalHotKeys() {
