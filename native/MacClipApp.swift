@@ -2279,6 +2279,10 @@ struct CompactPopupView: View {
     }
 }
 
+private final class RowHoverState: ObservableObject {
+    @Published var isHovered = false
+}
+
 private struct ClipItemRowView: View {
     let item: ClipEntry
     let isInserted: Bool
@@ -2287,7 +2291,11 @@ private struct ClipItemRowView: View {
     let onTogglePin: () -> Void
     let onDelete: () -> Void
 
-    @State private var isHovered = false
+    @StateObject private var hoverState = RowHoverState()
+    private var isHovered: Bool {
+        get { hoverState.isHovered }
+        nonmutating set { hoverState.isHovered = newValue }
+    }
 
     var body: some View {
         let rowBg = isInserted
